@@ -4,7 +4,9 @@
 
 ## 실행
 
-PowerShell에서:
+GitHub 릴리스의 소스 ZIP을 압축 해제하고, Windows x64용 Python 3.11과 FFmpeg를 설치합니다. Python 설치 시 Python Launcher를 포함하고, `ffmpeg`와 `ffprobe`를 PATH에서 실행할 수 있어야 합니다.
+
+소스 폴더에서 PowerShell을 열고 실행합니다. 처음 실행할 때 필요한 패키지가 설치됩니다.
 
 ```powershell
 cd band-lyric-sync-tool
@@ -35,11 +37,17 @@ cd band-lyric-sync-tool
 2. 아티스트/곡 제목을 입력합니다.
 3. 가사를 붙여넣습니다.
    - 일반 가사: 자동으로 줄 단위 싱크를 시도합니다.
-   - LRC 형식: `[01:23.45]가사` 타임스탬프를 그대로 사용합니다.
+   - LRC 형식: `[01:23.45]가사` 타임스탬프를 초기 탐색에 사용합니다.
+   - 가사나 번역을 여러 줄로 표시하려면 같은 자막 블록 안에 이어서 입력하세요.
 4. 폰트, 크기, 위치, 색상, 테두리 등을 지정합니다.
-5. `Create subtitles`를 누르면 `ASS`, `SRT`, 자막 입힌 `MP4`가 생성됩니다.
+   - 스타일 탭에서 미리 볼 수 있으며, 스타일은 ASS와 자막을 입힌 MP4에 적용됩니다. SRT에는 가사와 시간만 저장됩니다.
+5. 자막을 생성하고 결과 영상에서 타임라인을 검토합니다. 타임라인에서 행을 선택하면 MP4 미리보기가 해당 시점으로 이동합니다. `ASS`, `SRT`, 자막 입힌 `MP4`를 저장할 수 있습니다.
 
 ## 정확도 메모
+
+- 기본 `공연 보컬 기준점` 모드는 공연의 단어 시각을 빈 줄로 구분한 가사 또는 LRC와 대조합니다. 원곡 파일이나 URL은 초기 시간축을 잡는 데 쓰며, 시간이 있는 LRC만으로도 실행할 수 있습니다.
+- 구간 보간은 가까이 있는 두 보컬 기준점 사이에서만 적용합니다. 타임라인의 `검토 필요`에는 보간된 줄과 참조 시각을 유지한 줄을 표시합니다.
+- 이전 방식과 비교하려면 정렬 탭의 `기존 레퍼런스 DTW`를 선택합니다.
 
 - `Reference audio DTW`는 빈 줄로 나눈 모든 입력 가사 블록을 각각 별도 자막으로 보존합니다.
 - `Find LRCLIB match`는 오타와 괄호 표기를 보정하고, YouTube 공식 음원의 아티스트·곡 메타데이터까지 사용해 입력란을 자동완성합니다.
@@ -51,8 +59,9 @@ cd band-lyric-sync-tool
 - 전조를 12개 반음 후보에서 자동 탐색하고, 크로마와 피치 온셋을 결합한 다중 해상도 DTW를 사용합니다.
 - 새 다중 해상도 정렬과 기존 정렬을 함께 채점해 더 안정적인 시간축을 자동 선택합니다.
 - `Separate vocals first`를 켠 Reference DTW 모드는 공연 보컬을 겹치는 구간으로 두 번 강제정렬하고, 두 결과가 합의하는 가사 줄만 추가로 보정합니다.
-- NVIDIA GPU가 있으면 Demucs는 CUDA를, 자막 영상 인코딩은 `h264_nvenc`를 자동으로 사용합니다.
-- DTW 특징 추출과 시간 경로 계산은 CPU 작업이며, GPU 인코딩 실패 시 `libx264`로 자동 전환됩니다.
+- 호환되는 NVIDIA GPU 및 드라이버가 있고 PyTorch에서 CUDA가 활성화되면 Demucs 보컬 분리에 GPU를 사용합니다.
+- 공연 보컬 기준점 모드의 Faster Whisper도 NVIDIA 가속을 시도합니다. GPU 실행에는 설치된 CTranslate2 버전과 맞는 CUDA, cuBLAS, cuDNN 라이브러리가 필요합니다. GPU 실행이 실패하면 CPU로 재시도합니다. [Faster Whisper GPU 요구 사항](https://github.com/SYSTRAN/faster-whisper#gpu)
+- 지원되는 NVIDIA GPU와 FFmpeg에서 `h264_nvenc`로 MP4를 인코딩하며, 실패하면 `libx264`로 재시도합니다. DTW 특징 추출과 시간 경로 계산은 CPU에서 실행합니다. 현재 구현은 AMD나 Intel GPU의 별도 가속 경로를 사용하지 않습니다.
 - 밴드 공연 음원은 악기/관객 소리 때문에 자동 싱크가 흔들릴 수 있습니다.
 - `Separate vocals first`를 켜면 Demucs로 보컬을 분리한 뒤 정렬해서 정확도가 좋아질 수 있지만 시간이 더 걸립니다.
 - 첫 사용 시 Whisper/Demucs 모델 파일을 추가로 다운로드할 수 있습니다.

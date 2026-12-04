@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -6,6 +7,110 @@ import app
 
 
 class AlignmentTests(unittest.TestCase):
+    def test_cover_uses_local_anchors_and_never_interpolates_across_an_interlude(self):
+        captions = [
+            app.CaptionLine(start, start + 2, display, sync_text=spoken)
+            for start, display, spoken in [
+                (2, "First line\nTranslation", "First line"),
+                (6, "Brief unheard phrase", "Brief unheard phrase"),
+                (10, "Morning comes", "Morning comes"),
+                (14, "Before the break", "Before the break"),
+                (22, "After the break", "After the break"),
+            ]
+        ]
+        words = [
+            app.VocalWord(start, start + 1.2, phrase, 0.95)
+            for start, phrase in [(3, "First line"), (12, "Morning comes"), (21, "After the break")]
+        ]
+
+        output = app.align_cover_vocal_anchors(captions, words, 30)
+
+        self.assertEqual([caption.start for caption in output], [3, 7.5, 12, 14, 21])
+        self.assertEqual([caption.timing_source for caption in output],
+                         ["vocal", "interpolated", "vocal", "reference", "vocal"])
+        self.assertEqual(output[0].text, captions[0].text)
+        app.validate_caption_sequence(output, len(captions))
+
+    def test_cover_flags_ambiguous_repeated_lyrics_and_weak_matches(self):
+        captions = [app.CaptionLine(10, 12, "Hold the light"), app.CaptionLine(15, 18, "Follow the road")]
+        words = [
+            app.VocalWord(8, 9, "Hold the light", 0.95),
+            app.VocalWord(12, 13, "Hold the light", 0.96),
+            app.VocalWord(16, 17, "Follow the road", 0.30),
+        ]
+
+        output = app.align_cover_vocal_anchors(captions, words, 20)
+
+        self.assertEqual([caption.start for caption in output], [10, 15])
+        review = app.timeline_rows([caption.__dict__ for caption in output], "검토 필요")
+        self.assertEqual([row[0] for row in review], ["1", "2"])
+
+    def test_cover_rejects_a_word_start_stretched_across_a_quiet_gap(self):
+        captions = [app.CaptionLine(8.1, 11.8, "Follow the river")]
+        words = [
+            app.VocalWord(5.75, 8.55, "Follow", 0.85),
+            app.VocalWord(8.55, 8.75, "the", 0.9),
+            app.VocalWord(8.75, 9.1, "river", 0.95),
+        ]
+
+        output = app.align_cover_vocal_anchors(captions, words, 14, [(3.3, 6.4), (8.0, 9.4)])
+
+        self.assertEqual(output[0].start, 8.0)
+        self.assertEqual(output[0].timing_source, "vocal")
+
+    def test_cover_preserves_an_audio_reference_when_vocals_already_agree(self):
+        captions = [app.CaptionLine(4, 6, "Hold the light"), app.CaptionLine(10, 13, "Follow the river")]
+        words = [
+            app.VocalWord(3.73, 5.2, "Hold the light", 0.95),
+            app.VocalWord(11.2, 12.8, "Follow the river", 0.95),
+        ]
+
+        output = app.align_cover_vocal_anchors(captions, words, 15, preserve_reference_within=0.35)
+
+        self.assertEqual([caption.start for caption in output], [4, 11.2])
+
+    def test_cover_lrc_preserves_translation_and_the_interlude_boundary(self):
+        captions = app.parse_cover_lrc(
+            "[00:01.00] Line one\nTranslation\n\n[00:03.00]\n[00:10.00] Line two", "Line 1"
+        )
+
+        self.assertEqual(captions[0].text, "Line one\nTranslation")
+        self.assertEqual(captions[0].sync_text, "Line one")
+        self.assertAlmostEqual(captions[0].end, 2.95)
+        self.assertEqual(captions[1].start, 10)
+
+    def test_cover_lrc_reaches_vocal_alignment_through_the_export_entry_point(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            words = [app.VocalWord(3.2, 4.3, "Follow the river", 0.98)]
+            with (
+                patch.object(app, "ffprobe_duration", return_value=10),
+                patch.object(app, "make_job_dir", return_value=job),
+                patch.object(app, "extract_audio"),
+                patch.object(app, "detect_vocal_activity", return_value=[]),
+                patch.object(app, "transcribe_vocal_words", return_value=(words, "CPU")),
+            ):
+                _, srt, _, status, _ = app.create_subtitles(
+                    "video.mp4", None, None, None, None, "[00:01.00] Follow the river\nTranslation",
+                    "Blank-line blocks", "Line 1", app.COVER_MODE, 0, None, True, True,
+                    "Keep LRC start, fit end", None, 48, "Bottom center", 70,
+                    None, None, 2.5, 1, "small", "en", False, False,
+                )
+            self.assertIn("보컬 기준점 1/1", status)
+            self.assertIsNotNone(srt)
+            self.assertIn("00:00:03,200 --> 00:00:04,300\nFollow the river\nTranslation",
+                          Path(srt).read_text(encoding="utf-8"))
+            self.assertIn("Style: Default,Malgun Gothic,48,&H00FFFFFF,&H000000FF,&H00000000",
+                          Path(srt).with_suffix(".ass").read_text(encoding="utf-8-sig"))
+
+    def test_lrclib_autocomplete_accepts_blank_web_fields(self):
+        with patch.object(app, "_lrclib_request") as request:
+            artist, title, status = app.autocomplete_lrclib_fields(None, None, None)
+
+        self.assertEqual((artist, title), ("", ""))
+        self.assertIn("song title is empty", status)
+        request.assert_not_called()
+
     def test_empty_lrc_rows_end_the_previous_caption(self):
         items = app.parse_lrc_items(
             "[00:01.00] first line\n[00:03.00] \n[00:10.00] second line\n[00:16.00] ",
@@ -31,6 +136,7 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual(len(captions), len(blocks))
         self.assertLess(captions[1].start, captions[2].start)
         self.assertLessEqual(captions[1].end, captions[2].start)
+        self.assertEqual([caption.sync_text for caption in captions], ["first", "second", "third"])
 
     def test_text_matching_handles_skipped_and_split_lrc_rows(self):
         blocks = [

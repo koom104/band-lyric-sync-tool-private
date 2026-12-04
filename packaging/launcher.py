@@ -98,6 +98,7 @@ def main() -> None:
             inbrowser=open_browser,
             show_error=True,
             allowed_paths=[str(data_root)],
+            **app.studio_launch_options(),
         )
     except Exception as exc:
         print(f"Startup failed: {type(exc).__name__}: {exc}")

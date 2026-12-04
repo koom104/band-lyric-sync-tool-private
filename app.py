@@ -7,13 +7,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import wave
-from dataclasses import dataclass
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
@@ -37,6 +39,7 @@ else:
     DATA_ROOT = Path(os.environ.get("LOCALAPPDATA", ROOT)) / "BandLyricSync"
 JOBS = DATA_ROOT / "jobs"
 JOBS.mkdir(parents=True, exist_ok=True)
+COVER_MODE = "Cover vocal anchors"
 
 
 @dataclass
@@ -46,6 +49,7 @@ class CaptionLine:
     text: str
     score: float = 1.0
     sync_text: str = ""
+    timing_source: str = ""
 
 
 @dataclass
@@ -53,6 +57,21 @@ class WhisperSegment:
     start: float
     end: float
     text: str
+
+
+@dataclass(frozen=True)
+class VocalWord:
+    start: float
+    end: float
+    text: str
+    probability: float
+
+
+@dataclass(frozen=True)
+class VocalAnchor:
+    start: float
+    end: float
+    score: float
 
 
 @dataclass
@@ -66,6 +85,7 @@ class TimedLyric:
     start: float
     end: float
     text: str
+    shared_text: bool = False
 
 
 @dataclass
@@ -408,12 +428,18 @@ def parse_lrc(lyrics: str, duration: float) -> list[CaptionLine] | None:
     return [CaptionLine(item.start, item.end, item.text) for item in items]
 
 
-def parse_lrc_items(lyrics: str, duration: float) -> list[TimedLyric]:
+def parse_lrc_items(
+    lyrics: str, duration: float, *, keep_continuation: bool = False
+) -> list[TimedLyric]:
     pattern = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")
     events: list[tuple[float, str]] = []
     for raw in lyrics.splitlines():
-        match = pattern.match(raw.strip())
+        line = raw.strip()
+        match = pattern.match(line)
         if not match:
+            if keep_continuation and line and not line.startswith("[") and events and events[-1][1]:
+                start, text = events[-1]
+                events[-1] = (start, text + "\n" + line)
             continue
         minutes = int(match.group(1))
         seconds = int(match.group(2))
@@ -651,10 +677,13 @@ def fetch_lrclib_synced_lyrics(
 
 
 def autocomplete_lrclib_fields(
-    artist: str,
-    song_title: str,
-    reference_youtube_url: str,
+    artist: str | None,
+    song_title: str | None,
+    reference_youtube_url: str | None,
 ) -> tuple[str, str, str]:
+    artist = (artist or "").strip()
+    song_title = (song_title or "").strip()
+    reference_youtube_url = (reference_youtube_url or "").strip()
     search_pairs = [(artist, song_title, "입력값")]
     detected_artist, detected_title, detected_duration = probe_youtube_reference_details(
         reference_youtube_url,
@@ -874,6 +903,186 @@ def distribute_blocks(blocks: list[LyricBlock], duration: float) -> list[Caption
         end = min(usable_end, max(start + 0.2, next_start - 0.05))
         captions.append(CaptionLine(start, end, block.text, 0.0))
     return captions
+
+
+def transcribe_vocal_words(
+    audio: Path, model_size: str, language: str
+) -> tuple[list[VocalWord], str]:
+    import ctranslate2
+    from faster_whisper import WhisperModel
+
+    def recognize(device: str, compute_type: str) -> list[VocalWord]:
+        model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        segments, _ = model.transcribe(
+            str(audio),
+            language=None if language == "auto" else language,
+            word_timestamps=True,
+            condition_on_previous_text=False,
+            vad_filter=False,
+            beam_size=5,
+        )
+        return [
+            VocalWord(float(word.start), float(word.end), word.word, float(word.probability))
+            for segment in segments
+            if segment.no_speech_prob < 0.6
+            for word in (segment.words or [])
+        ]
+
+    try:
+        if ctranslate2.get_cuda_device_count():
+            return recognize("cuda", "float16"), "CUDA"
+    except (RuntimeError, OSError, ValueError):
+        # Missing CUDA libraries or a device error may only appear during iteration.
+        pass
+    return recognize("cpu", "int8"), "CPU"
+
+
+def align_cover_vocal_anchors(
+    captions: list[CaptionLine],
+    words: list[VocalWord],
+    duration: float,
+    activity: list[tuple[float, float]] | None = None,
+    *,
+    preserve_reference_within: float = 0.0,
+) -> list[CaptionLine]:
+    """Match independently recognized phrases, then interpolate only within a section."""
+    transcript = sorted(
+        (
+            (word, normalize_for_lyric_match(word.text))
+            for word in words
+            if 0 <= word.start < word.end <= duration and word.probability >= 0.15
+        ),
+        key=lambda item: item[0].start,
+    )
+    transcript = [item for item in transcript if item[1]]
+    word_starts = [word.start for word, _ in transcript]
+    matches: list[tuple[int, VocalAnchor]] = []
+    for index, caption in enumerate(captions):
+        phrase = normalize_for_lyric_match(caption.sync_text or caption.text)
+        if len(phrase) < 4:
+            continue
+        radius = min(12.0, max(5.0, (caption.end - caption.start) * 2))
+        first = bisect_left(word_starts, caption.start - radius)
+        last = bisect_right(word_starts, caption.start + radius)
+        candidates: list[VocalAnchor] = []
+        for begin in range(first, last):
+            joined = ""
+            probability = 0.0
+            first_word = transcript[begin][0]
+            start = first_word.start
+            if activity and first_word.end - start >= 0.75:
+                # Whisper can stretch the first word backwards across an instrumental gap.
+                # Only prefer a later acoustic onset when it also fits the reference better.
+                onsets = [
+                    onset for onset, end in activity
+                    if start + 0.25 < onset <= first_word.end - 0.10
+                    and end >= first_word.end
+                ]
+                if onsets:
+                    onset = min(onsets, key=lambda time: abs(time - caption.start))
+                    if abs(onset - caption.start) + 0.25 < abs(start - caption.start):
+                        start = onset
+            end = start
+            best = None
+            for offset in range(begin, len(transcript)):
+                word, text = transcript[offset]
+                if word.start - end > 2.0 or word.end - start > max(4.0, (caption.end - caption.start) * 2):
+                    break
+                end = max(end, word.end)
+                joined += text
+                if len(joined) > len(phrase) * 1.25:
+                    break
+                probability += word.probability
+                if len(joined) < len(phrase) * 0.8 or end - start < 0.16:
+                    continue
+                score = SequenceMatcher(None, phrase, joined, autojunk=False).ratio()
+                confidence = probability / (offset - begin + 1)
+                if score < (1.0 if len(phrase) < 8 else 0.86) or confidence < 0.45:
+                    continue
+                if not (joined.startswith(phrase[:2]) and joined.endswith(phrase[-2:])):
+                    continue
+                candidate = VocalAnchor(start, end, score * (0.85 + 0.15 * confidence))
+                if best is None or candidate.score > best.score:
+                    best = candidate
+            if best is not None:
+                candidates.append(best)
+
+        candidates.sort(key=lambda match: (-match.score, abs(match.start - caption.start)))
+        if not candidates:
+            continue
+        best = candidates[0]
+        if any(best.score - item.score <= 0.06 and abs(best.start - item.start) >= 0.75 for item in candidates[1:]):
+            continue
+        if abs(best.start - caption.start) <= preserve_reference_within and caption.start + 0.16 < best.end:
+            best = replace(best, start=caption.start)
+        matches.append((index, best))
+
+    # Choose the strongest chronological chain. Overlapping words cannot anchor two lines.
+    scores = [match.score for _, match in matches]
+    previous: list[int | None] = [None] * len(matches)
+    for right, (_, later) in enumerate(matches):
+        for left in range(right):
+            earlier = matches[left][1]
+            total = scores[left] + later.score
+            if earlier.end <= later.start + 0.08 and total > scores[right]:
+                scores[right] = total
+                previous[right] = left
+    anchors: dict[int, VocalAnchor] = {}
+    cursor = max(range(len(scores)), key=scores.__getitem__) if scores else None
+    while cursor is not None:
+        index, anchor = matches[cursor]
+        anchors[index] = anchor
+        cursor = previous[cursor]
+
+    # Re-evaluate interpolation if a conflict forces an anchor back to its baseline.
+    while True:
+        refined = [replace(caption, timing_source="reference") for caption in captions]
+        for index, anchor in anchors.items():
+            refined[index] = replace(
+                captions[index], start=anchor.start, end=anchor.end, timing_source="vocal"
+            )
+        ordered = sorted(anchors)
+        for left, right in zip(ordered, ordered[1:]):
+            span = captions[right].start - captions[left].start
+            if not (0 < span <= 24) or right - left < 2:
+                continue
+            if any(captions[i + 1].start - captions[i].end >= 3 for i in range(left, right)):
+                continue
+            speed = (anchors[right].start - anchors[left].start) / span
+            if not 0.7 <= speed <= 1.35:
+                continue
+            for index in range(left + 1, right):
+                caption = captions[index]
+                start = anchors[left].start + (caption.start - captions[left].start) * speed
+                end = start + (caption.end - caption.start) * speed
+                refined[index] = replace(caption, start=start, end=end, timing_source="interpolated")
+
+        conflict = next(
+            (
+                index
+                for index, (left, right) in enumerate(zip(refined, refined[1:]))
+                if right.start - left.start < min(0.16, captions[index + 1].start - captions[index].start) - 1e-6
+            ),
+            None,
+        )
+        if conflict is None:
+            break
+        involved = [index for index in (conflict, conflict + 1) if index in anchors]
+        if not involved:
+            # Two lines within the same affine interval are still ordered.
+            involved = [
+                index for index in ordered
+                if index == max((key for key in ordered if key < conflict), default=-1)
+                or index == min((key for key in ordered if key > conflict + 1), default=-1)
+            ]
+        if not involved:
+            return [replace(caption, timing_source="reference") for caption in captions]
+        del anchors[min(involved, key=lambda index: anchors[index].score)]
+
+    for index, caption in enumerate(refined):
+        limit = refined[index + 1].start if index + 1 < len(refined) else duration
+        refined[index] = replace(caption, end=min(caption.end, limit))
+    return refined
 
 
 def distribute_lines(lines: list[str], duration: float) -> list[CaptionLine]:
@@ -1152,7 +1361,7 @@ def apply_global_offset(captions: list[CaptionLine], offset_seconds: float, dura
     for caption in captions:
         start = min(max(0.0, caption.start + offset_seconds), duration)
         end = min(max(start + 0.2, caption.end + offset_seconds), duration)
-        shifted.append(CaptionLine(start, end, caption.text, caption.score, caption.sync_text))
+        shifted.append(replace(caption, start=start, end=end))
     return shifted
 
 
@@ -1559,8 +1768,23 @@ def warp_captions_with_dtw(
     performance_audio: Path,
     work_dir: Path,
     performance_duration: float,
+    *,
+    isolate: bool = False,
 ) -> tuple[list[CaptionLine], str]:
-    ref_axis, perf_axis, status = build_dtw_time_map(reference_audio, performance_audio, work_dir / "dtw")
+    dtw_dir = work_dir / "dtw"
+    if isolate:
+        dtw_dir.mkdir(parents=True, exist_ok=True)
+        result = dtw_dir / "time_map.npz"
+        try:
+            run([sys.executable, str(Path(__file__).resolve()), "--dtw-worker",
+                 str(reference_audio.resolve()), str(performance_audio.resolve()), str(dtw_dir.resolve())])
+            with np.load(result, allow_pickle=False) as payload:
+                ref_axis, perf_axis, status = payload["reference"], payload["performance"], str(payload["status"].item())
+        except (OSError, RuntimeError, ValueError) as exc:
+            (dtw_dir / "worker_error.txt").write_text(str(exc), encoding="utf-8")
+            raise gr.Error("원곡 오디오 정렬 프로세스가 완료되지 않았습니다.") from exc
+    else:
+        ref_axis, perf_axis, status = build_dtw_time_map(reference_audio, performance_audio, dtw_dir)
     raw_starts: list[float] = []
     raw_ends: list[float] = []
     for caption in captions:
@@ -2088,7 +2312,7 @@ def _expand_lrc_items_for_blocks(blocks: list[LyricBlock], items: list[TimedLyri
         for part_idx in range(part_count):
             start = boundaries[part_idx]
             end = max(start + 0.20, boundaries[part_idx + 1])
-            expanded.append(TimedLyric(start, min(item.end, end), item.text))
+            expanded.append(TimedLyric(start, min(item.end, end), item.text, part_count > 1))
         block_cursor += part_count
     return expanded
 
@@ -2194,7 +2418,7 @@ def _match_blocks_and_lrc_groups(
         boundaries.append(end)
         item_text = " ".join(item.text for item in grouped_items)
         for part_idx in range(len(grouped_blocks)):
-            timing_items.append(TimedLyric(boundaries[part_idx], boundaries[part_idx + 1], item_text))
+            timing_items.append(TimedLyric(boundaries[part_idx], boundaries[part_idx + 1], item_text, True))
     return timing_items, average_score
 
 
@@ -2218,7 +2442,7 @@ def align_blocks_to_lrc(blocks: list[LyricBlock], lrc_text: str, duration: float
                 min(duration, item.end),
                 block.text,
                 score,
-                item.text,
+                block.sync_text if item.shared_text else item.text,
             )
         )
     avg_score = structural_score if structural_score >= 0.22 else sum(scores) / max(1, len(scores))
@@ -2274,6 +2498,8 @@ def write_ass(
     margin_v: int,
 ) -> None:
     alignment = {"Bottom center": 2, "Middle center": 5, "Top center": 8}[position]
+    font = re.sub(r"[,\r\n]", " ", font).strip() or "Malgun Gothic"
+    title = " ".join(title.splitlines())
     header = f"""[Script Info]
 Title: {title}
 ScriptType: v4.00+
@@ -2365,6 +2591,117 @@ def safe_slug(text: str) -> str:
     return slug.strip("_") or "subtitle"
 
 
+def parse_cover_lrc(lyrics: str, sync_source: str) -> list[CaptionLine]:
+    return [
+        CaptionLine(item.start, item.end, item.text, sync_text=choose_sync_text(item.text, sync_source))
+        for item in parse_lrc_items(lyrics, 24 * 3600, keep_continuation=True)
+    ]
+
+
+def make_cover_captions(
+    video: Path,
+    reference_file: object,
+    reference_youtube_url: str,
+    artist: str,
+    song_title: str,
+    lyrics: str,
+    lyric_grouping: str,
+    sync_source: str,
+    use_lrclib: bool,
+    model_size: str,
+    language: str,
+    separate_first: bool,
+    duration: float,
+    job: Path,
+) -> tuple[list[CaptionLine], str]:
+    reference_audio = None
+    reference_duration = None
+    notes = []
+    if reference_file or reference_youtube_url.strip():
+        reference_audio, note, artist, song_title = prepare_reference_audio(
+            reference_file, reference_youtube_url, artist, song_title, duration, job
+        )
+        reference_duration = ffprobe_duration(reference_audio)
+        notes.append(note)
+
+    baseline = parse_cover_lrc(lyrics, sync_source)
+    if baseline:
+        notes.append("입력 LRC")
+    else:
+        cleaned, removed = remove_duplicate_full_lyrics(lyrics)
+        blocks = split_lyric_blocks(cleaned, lyric_grouping, sync_source)
+        if not blocks:
+            raise gr.Error("정렬할 가사 블록이 없습니다.")
+        if removed:
+            notes.append("중복 가사 1회 제거")
+        lrc = ""
+        if use_lrclib:
+            lrc, note = fetch_lrclib_synced_lyrics(
+                artist, song_title, reference_duration or duration, len(blocks)
+            )
+            notes.append(note)
+        if lrc:
+            baseline, _, _ = align_blocks_to_lrc(blocks, lrc, reference_duration or 24 * 3600)
+        elif reference_audio is not None and reference_duration is not None:
+            baseline, _, _, note = align_blocks_to_reference_without_lrc(
+                blocks, reference_audio, job, reference_duration, model_size, language, separate_first
+            )
+            baseline = [replace(caption, sync_text=block.sync_text) for caption, block in zip(baseline, blocks)]
+            notes.append(note)
+        else:
+            raise gr.Error("시간이 있는 LRC를 붙여넣거나 원곡 파일 또는 링크를 추가하세요.")
+
+    validate_caption_sequence(baseline, len(baseline))
+    reference_tolerance = 0.0
+    if reference_audio is not None:
+        performance_audio = job / "performance_22050.wav"
+        extract_alignment_audio(video, performance_audio)
+        try:
+            baseline, note = warp_captions_with_dtw(
+                baseline, reference_audio, performance_audio, job, duration, isolate=True
+            )
+            # Windowed audio activity and recognized word times have limited onset precision.
+            reference_tolerance = 0.35
+            notes.append(note)
+        except gr.Error as exc:
+            notes.append(f"원곡 오디오 정렬 생략: {exc}")
+    if baseline[-1].end > duration:
+        scale = duration / baseline[-1].end
+        baseline = [replace(caption, start=caption.start * scale, end=caption.end * scale) for caption in baseline]
+        notes.append("영상 길이에 맞춰 초기 탐색 범위 조정")
+
+    audio = job / "audio.wav"
+    extract_audio(video, audio)
+    vocal_audio = audio
+    if separate_first:
+        try:
+            vocal_audio = separate_vocals(audio, job / "performance_vocals")
+        except (RuntimeError, OSError) as exc:
+            notes.append(f"보컬 분리 실패로 원본 음성 사용: {exc}")
+    alignment_blocks = [LyricBlock(caption.text, caption.sync_text) for caption in baseline]
+    detected_language = infer_lyric_language(alignment_blocks, language) or "auto"
+    try:
+        words, device = transcribe_vocal_words(vocal_audio, model_size, detected_language)
+        notes.append(f"보컬 인식 {device}")
+    except (RuntimeError, OSError, ValueError) as exc:
+        words = []
+        notes.append(f"보컬 인식 실패: {exc}")
+    activity = []
+    if words:
+        try:
+            activity = detect_vocal_activity(vocal_audio, job / "cover_activity", duration)
+        except (RuntimeError, OSError, wave.Error) as exc:
+            notes.append(f"발성 구간 검사 생략: {exc}")
+    captions = align_cover_vocal_anchors(
+        baseline, words, duration, activity, preserve_reference_within=reference_tolerance
+    )
+    validate_caption_sequence(captions, len(baseline))
+    direct = sum(caption.timing_source == "vocal" for caption in captions)
+    interpolated = sum(caption.timing_source == "interpolated" for caption in captions)
+    notes.insert(0, f"보컬 기준점 {direct}/{len(captions)} · 구간 보간 {interpolated} · 참조 유지 {len(captions) - direct - interpolated}")
+    return captions, " / ".join(notes)
+
+
 def make_job_dir(video_path: str, artist: str, song_title: str) -> Path:
     seed = f"{video_path}|{artist}|{song_title}|{time.time()}".encode("utf-8")
     job = JOBS / hashlib.sha1(seed).hexdigest()[:12]
@@ -2388,53 +2725,53 @@ def resolve_uploaded_path(value: object) -> Path | None:
 def create_subtitles(
     video_file: object,
     reference_file: object,
-    reference_youtube_url: str,
-    artist: str,
-    song_title: str,
-    lyrics: str,
+    reference_youtube_url: str | None,
+    artist: str | None,
+    song_title: str | None,
+    lyrics: str | None,
     lyric_grouping: str,
     sync_source: str,
     alignment_mode: str,
     global_offset: float,
-    timing_anchors: str,
+    timing_anchors: str | None,
     use_lrclib: bool,
     auto_fit_vocal_span: bool,
     auto_fit_mode: str,
-    font: str,
+    font: str | None,
     font_size: int,
     position: str,
     margin_v: int,
-    primary_color: str,
-    outline_color: str,
+    primary_color: str | None,
+    outline_color: str | None,
     outline: float,
     shadow: float,
     model_size: str,
     language: str,
     separate_first: bool,
     burn_video: bool,
-) -> tuple[str, str | None, str | None, str, str]:
+) -> tuple[str | None, str | None, str | None, str, str]:
     try:
         return _create_subtitles_impl(
             video_file,
             reference_file,
-            reference_youtube_url,
-            artist,
-            song_title,
-            lyrics,
+            (reference_youtube_url or "").strip(),
+            (artist or "").strip(),
+            (song_title or "").strip(),
+            lyrics or "",
             lyric_grouping,
             sync_source,
             alignment_mode,
             global_offset,
-            timing_anchors,
+            timing_anchors or "",
             use_lrclib,
             auto_fit_vocal_span,
             auto_fit_mode,
-            font,
+            font or "",
             font_size,
             position,
             margin_v,
-            primary_color,
-            outline_color,
+            primary_color or "#FFFFFF",
+            outline_color or "#000000",
             outline,
             shadow,
             model_size,
@@ -2492,7 +2829,15 @@ def _create_subtitles_impl(
     meta_path = job / "alignment.json"
 
     lrc_lines = parse_lrc(lyrics, duration)
-    if lrc_lines is not None:
+    if alignment_mode == COVER_MODE:
+        captions, status = make_cover_captions(
+            video, reference_file, reference_youtube_url, artist, song_title, lyrics,
+            lyric_grouping, sync_source, use_lrclib, model_size, language, separate_first,
+            duration, job,
+        )
+        captions = apply_global_offset(captions, float(global_offset), duration)
+        validate_caption_sequence(captions, len(captions))
+    elif lrc_lines is not None:
         captions = lrc_lines
         status = f"LRC 타임스탬프 {len(captions)}줄을 사용했습니다."
     else:
@@ -2672,11 +3017,28 @@ def _create_subtitles_impl(
             encoding="utf-8",
         )
 
+    if alignment_mode == COVER_MODE or lrc_lines is not None:
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "artist": artist,
+                    "song_title": song_title,
+                    "duration": duration,
+                    "alignment_mode": alignment_mode,
+                    "lrc_status": status,
+                    "captions": [caption.__dict__ for caption in captions],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
     write_ass(
         captions,
         ass_path,
         title=f"{artist} - {song_title}".strip(" -"),
-        font=font.strip() or "Malgun Gothic",
+        font=(font or "").strip() or "Malgun Gothic",
         font_size=int(font_size),
         position=position,
         primary_color=primary_color,
@@ -2703,111 +3065,242 @@ def _create_subtitles_impl(
     return str(ass_path), str(srt_path), video_output, status, preview
 
 
+STUDIO_CSS = """
+.gradio-container { max-width: 1440px !important; padding: 24px clamp(14px, 3vw, 44px) !important; }
+.studio-header { border-bottom: 1px solid var(--border-color-primary); padding-bottom: 16px; margin-bottom: 18px; }
+.studio-header h1 { font-size: 24px; margin: 0; letter-spacing: 0; }
+.studio-header p { color: var(--body-text-color-subdued); margin: 5px 0 0; font-size: 13px; }
+.studio-layout { gap: 24px !important; align-items: start !important; }
+.studio-heading h2 { font-size: 16px; margin: 0 0 4px; letter-spacing: 0; }
+#studio-preview { aspect-ratio: 16 / 9; min-height: 0; background: #171d21; border-radius: 8px; }
+#studio-preview video { aspect-ratio: 16 / 9; object-fit: contain; }
+#studio-preview svg { color: #9aadaf; }
+#studio-status textarea { font-size: 13px; }
+#studio-generate { min-height: 42px; }
+.studio-downloads { display: grid !important; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.studio-downloads > * { min-width: 0 !important; }
+#studio-timeline table { table-layout: fixed; }
+#studio-timeline td { white-space: pre-wrap; overflow-wrap: anywhere; }
+.subtitle-style-stage {
+  aspect-ratio: 16 / 9; container-type: inline-size; display: grid; justify-items: center;
+  background: #20292b; border-radius: 8px; overflow: hidden; margin-bottom: 10px;
+}
+.subtitle-style-stage span { text-align: center; align-self: center; max-width: 90%; overflow-wrap: anywhere; }
+.subtitle-style-stage[data-position="top"] span { align-self: start; margin-top: var(--margin); }
+.subtitle-style-stage[data-position="bottom"] span { align-self: end; margin-bottom: var(--margin); }
+@media (max-width: 820px) {
+  .studio-layout > div { flex-basis: 100% !important; min-width: 0 !important; }
+  .studio-layout { gap: 16px !important; }
+}
+"""
+
+
+def studio_launch_options() -> dict:
+    return {"css": STUDIO_CSS, "theme": gr.themes.Base(primary_hue="teal", neutral_hue="slate", radius_size="sm")}
+
+
+def subtitle_style_preview(
+    font: str, size: float, position: str, margin: float, primary: str,
+    border: str, outline: float, shadow: float, lyrics: str,
+) -> str:
+    placement = {"Top center": "top", "Bottom center": "bottom"}.get(position, "middle")
+    safe_font = re.sub(r"[^\w .-]", "", font or "") or "Malgun Gothic"
+    primary = primary if re.fullmatch(r"#[0-9a-fA-F]{6}", primary or "") else "#FFFFFF"
+    border = border if re.fullmatch(r"#[0-9a-fA-F]{6}", border or "") else "#000000"
+    line = re.sub(r"^(?:\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]\s*)+", "", (lyrics or "").lstrip())
+    sample = html.escape((line.splitlines() or ["공연 가사 자막"])[0][:100] or "공연 가사 자막")
+    style = (
+        f"font-family:'{safe_font}',sans-serif;font-size:{float(size) / 19.2}cqw;color:{primary};"
+        f"-webkit-text-stroke:{float(outline) / 9.6}cqw {border};paint-order:stroke fill;"
+        f"text-shadow:{float(shadow) / 19.2}cqw {float(shadow) / 19.2}cqw #000;"
+    )
+    return (
+        f'<div class="subtitle-style-stage" data-position="{placement}" style="--margin:{float(margin) / 19.2}cqw" '
+        f'aria-label="자막 스타일 미리보기"><span style="{style}">{sample}</span></div>'
+    )
+
+
+def timeline_rows(captions: list[dict], filter_mode: str) -> list[list[str]]:
+    labels = {
+        "vocal": "보컬 기준점",
+        "interpolated": "검토 · 보간",
+        "reference": "검토 · 참조",
+        "": "기존 모드",
+    }
+    return [
+        [str(index), srt_time(caption["start"]), srt_time(caption["end"]), caption["text"],
+         labels.get(caption.get("timing_source", ""), "기존 모드")]
+        for index, caption in enumerate(captions, 1)
+        if filter_mode != "검토 필요" or caption.get("timing_source") in ("reference", "interpolated")
+    ]
+
+
+def create_subtitles_for_studio(*args):
+    ass, srt, mp4, status, _preview = create_subtitles(*args)
+    captions = []
+    if ass:
+        metadata = json.loads(Path(ass).with_name("alignment.json").read_text(encoding="utf-8"))
+        captions = metadata["captions"]
+    filter_mode = "전체"
+    downloads = [gr.update(value=path, interactive=bool(path)) for path in (ass, srt, mp4)]
+    return (*downloads, mp4, status, captions, filter_mode, timeline_rows(captions, filter_mode))
+
+
+def selected_timestamp(captions: list[dict], filter_mode: str, event: gr.SelectData) -> float:
+    rows = timeline_rows(captions, filter_mode)
+    index = event.index[0] if isinstance(event.index, (list, tuple)) else event.index
+    if not isinstance(index, int) or not 0 <= index < len(rows):
+        return -1
+    return float(captions[int(rows[index][0]) - 1]["start"])
+
+
 def build_app() -> gr.Blocks:
     with gr.Blocks(title="Band Lyric Sync Tool") as demo:
-        gr.Markdown("# Band Lyric Sync Tool")
-        gr.Markdown("공연 영상과 확인된 가사를 넣으면 줄 단위 자막 싱크를 만들고, ASS/SRT와 자막 입힌 MP4를 생성합니다.")
+        gr.HTML(
+            '<header class="studio-header"><h1>Band Lyric Sync</h1>'
+            '<p>공연 가사 자막</p></header>'
+        )
+        with gr.Row(elem_classes="studio-layout"):
+            with gr.Column(scale=1, min_width=340):
+                gr.Markdown("## 입력 및 설정", elem_classes="studio-heading")
+                video = gr.File(label="공연 영상", file_types=["video"], type="filepath",
+                                height=132, elem_id="studio-input-video")
+                with gr.Tabs():
+                    with gr.Tab("가사"):
+                        with gr.Row():
+                            artist = gr.Textbox(label="아티스트", placeholder="아티스트 이름", min_width=120)
+                            song_title = gr.Textbox(label="곡 제목", placeholder="곡 제목", min_width=120)
+                        lyrics = gr.Textbox(
+                            label="가사 또는 LRC", lines=9, max_lines=15, elem_id="studio-lyrics",
+                            placeholder="가사 블록은 빈 줄로 구분하거나, 시간이 포함된 LRC를 붙여넣으세요.",
+                        )
+                        with gr.Row():
+                            lyric_grouping = gr.Dropdown(
+                                label="가사 단위", min_width=135,
+                                choices=[("빈 줄로 구분", "Blank-line blocks"), ("한 줄씩", "Every non-empty line")],
+                                value="Blank-line blocks",
+                            )
+                            sync_source = gr.Dropdown(
+                                label="블록의 원문 가사 줄", min_width=135,
+                                choices=[("첫 번째 줄", "Line 1"), ("두 번째 줄", "Line 2"),
+                                         ("세 번째 줄", "Line 3"), ("마지막 줄", "Last line"), ("전체", "All lines")],
+                                value="Line 1",
+                            )
+                    with gr.Tab("레퍼런스"):
+                        reference_file = gr.File(
+                            label="원곡 파일", file_types=["audio", "video"], type="filepath", elem_id="studio-reference"
+                        )
+                        reference_youtube_url = gr.Textbox(label="원곡 YouTube URL", placeholder="https://www.youtube.com/…")
+                        lrclib_autocomplete = gr.Button("LRCLIB 곡 정보 찾기", size="sm")
+                        use_lrclib = gr.Checkbox(label="LRCLIB에서 시간 정보 찾기", value=True)
+                        lookup_status = gr.Textbox(label="검색 결과", interactive=False)
+                    with gr.Tab("스타일"):
+                        style_preview = gr.HTML(
+                            subtitle_style_preview("Malgun Gothic", 48, "Bottom center", 70,
+                                                   "#FFFFFF", "#000000", 2.5, 1, ""),
+                            elem_id="studio-style-preview",
+                        )
+                        font = gr.Dropdown(
+                            label="글꼴", value="Malgun Gothic", allow_custom_value=True,
+                            choices=["Malgun Gothic", "Segoe UI", "Arial", "Yu Gothic", "Noto Sans CJK KR"],
+                            elem_id="studio-font",
+                        )
+                        font_size = gr.Slider(label="글자 크기", minimum=24, maximum=96, value=48, step=1)
+                        position = gr.Dropdown(label="자막 위치", choices=[("하단 중앙", "Bottom center"),
+                                               ("화면 중앙", "Middle center"), ("상단 중앙", "Top center")],
+                                               value="Bottom center")
+                        margin_v = gr.Slider(label="세로 여백", minimum=20, maximum=220, value=70, step=5)
+                        with gr.Row():
+                            primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=100)
+                            outline_color = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=100)
+                        with gr.Row():
+                            outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.5, step=0.5, min_width=125)
+                            shadow = gr.Slider(label="그림자", minimum=0, maximum=6, value=1, step=0.5, min_width=125)
+                    with gr.Tab("정렬"):
+                        alignment_mode = gr.Dropdown(
+                            label="정렬 방식",
+                            choices=[("공연 보컬 기준점", COVER_MODE), ("기존 레퍼런스 DTW", "Reference audio DTW"),
+                                     ("LRCLIB 시간 사용", "LRCLIB synced lyrics"), ("보컬 활동 구간", "Vocal activity sequential"),
+                                     ("Whisper 가사 유사도", "Whisper fuzzy match"), ("수동 기준점", "Manual anchors"),
+                                     ("균등 배치", "Even spacing")],
+                            value=COVER_MODE,
+                        )
+                        separate_first = gr.Checkbox(label="보컬 분리", value=True)
+                        with gr.Row():
+                            model_size = gr.Dropdown(
+                                label="Whisper 모델", choices=["small", "medium", "large-v3"],
+                                value="medium", min_width=125, elem_id="studio-model",
+                            )
+                            language = gr.Dropdown(label="보컬 언어", choices=[("자동", "auto"), ("한국어", "ko"),
+                                                    ("영어", "en"), ("일본어", "ja")], value="auto", min_width=125)
+                        with gr.Accordion("세부 설정", open=False):
+                            global_offset = gr.Slider(label="전체 시간 이동 (초)", minimum=-10, maximum=10, value=0, step=0.1)
+                            timing_anchors = gr.Textbox(label="수동 기준점", lines=2, placeholder="1=23.4")
+                            auto_fit_vocal_span = gr.Checkbox(label="기존 LRC 모드에서 보컬 길이 보정", value=True)
+                            auto_fit_mode = gr.Dropdown(label="보정 범위", choices=[("시작 시각 유지", "Keep LRC start, fit end"),
+                                                       ("시작·종료 보정", "Fit start and end")], value="Keep LRC start, fit end")
+                burn_video = gr.Checkbox(label="자막을 입힌 MP4 생성", value=True)
+                create = gr.Button("자막 생성", variant="primary", elem_id="studio-generate")
 
-        with gr.Row():
-            with gr.Column(scale=2):
-                video = gr.File(label="Input video file", file_types=["video"], type="filepath")
-                reference_file = gr.File(label="Reference audio/video file", file_types=["audio", "video"], type="filepath")
-                reference_youtube_url = gr.Textbox(label="Reference YouTube URL", placeholder="Official audio URL, used only in Reference audio DTW mode")
-                artist = gr.Textbox(label="Artist", placeholder="예: 아티스트명")
-                song_title = gr.Textbox(label="Song title", placeholder="예: 곡 제목")
-                lrclib_autocomplete = gr.Button("Find LRCLIB match")
-                lyrics = gr.Textbox(label="Lyrics or LRC", lines=16, placeholder="빈 줄로 자막 블록을 나누세요. 블록 안 줄바꿈은 한 자막 안에 유지됩니다.")
-                lyric_grouping = gr.Dropdown(
-                    label="Lyric grouping",
-                    choices=["Blank-line blocks", "Every non-empty line"],
-                    value="Blank-line blocks",
+            with gr.Column(scale=1, min_width=360):
+                gr.Markdown("## 결과 및 검토", elem_classes="studio-heading")
+                preview = gr.Video(label="결과 영상", interactive=False, buttons=[], elem_id="studio-preview")
+                with gr.Row(elem_classes="studio-downloads"):
+                    mp4_file = gr.DownloadButton("MP4", interactive=False, min_width=90)
+                    srt_file = gr.DownloadButton("SRT", interactive=False, min_width=90)
+                    ass_file = gr.DownloadButton("ASS", interactive=False, min_width=90)
+                status = gr.Textbox(label="작업 상태", lines=2, max_lines=4, interactive=False, elem_id="studio-status")
+                filter_mode = gr.Radio(["전체", "검토 필요"], label="자막 타임라인", value="전체")
+                timeline = gr.Dataframe(
+                    headers=["번호", "시작", "종료", "가사", "근거"], datatype="str", value=[],
+                    interactive=False, max_height=340, column_widths=[56, 111, 111, 270, 104], elem_id="studio-timeline",
                 )
-                sync_source = gr.Dropdown(
-                    label="Sync text line",
-                    choices=["Line 1", "Line 2", "Line 3", "Last line", "All lines"],
-                    value="Line 1",
-                )
-            with gr.Column(scale=1):
-                font = gr.Textbox(label="Font", value="Malgun Gothic")
-                font_size = gr.Slider(label="Font size", minimum=24, maximum=96, value=48, step=1)
-                position = gr.Dropdown(label="Position", choices=["Bottom center", "Middle center", "Top center"], value="Bottom center")
-                margin_v = gr.Slider(label="Vertical margin", minimum=20, maximum=220, value=70, step=5)
-                primary_color = gr.Textbox(label="Text color hex", value="#FFFFFF")
-                outline_color = gr.Textbox(label="Outline color hex", value="#000000")
-                outline = gr.Slider(label="Outline", minimum=0, maximum=8, value=2.5, step=0.5)
-                shadow = gr.Slider(label="Shadow", minimum=0, maximum=6, value=1.0, step=0.5)
-                alignment_mode = gr.Dropdown(
-                    label="Alignment mode",
-                    choices=["Reference audio DTW", "LRCLIB synced lyrics", "Vocal activity sequential", "Whisper fuzzy match", "Manual anchors", "Even spacing"],
-                    value="Reference audio DTW",
-                )
-                global_offset = gr.Slider(label="Global offset seconds", minimum=-10.0, maximum=10.0, value=0.0, step=0.1)
-                timing_anchors = gr.Textbox(label="Timing anchors", lines=3, placeholder="Manual anchors only, e.g. 1=23.4")
-                use_lrclib = gr.Checkbox(label="Try LRCLIB synced lyrics first", value=True)
-                auto_fit_vocal_span = gr.Checkbox(label="Auto fit timing to vocal span", value=True)
-                auto_fit_mode = gr.Dropdown(
-                    label="Auto fit mode",
-                    choices=["Keep LRC start, fit end", "Fit start and end"],
-                    value="Keep LRC start, fit end",
-                )
-                model_size = gr.Dropdown(label="Whisper model", choices=["small", "medium", "large-v3"], value="medium")
-                language = gr.Dropdown(label="Language", choices=["ko", "en", "ja", "auto"], value="auto")
-                separate_first = gr.Checkbox(label="Separate vocals first", value=True)
-                burn_video = gr.Checkbox(label="Create subtitled MP4", value=True)
-
-        create = gr.Button("Create subtitles", variant="primary")
-        status = gr.Textbox(label="Status", interactive=False)
-        preview = gr.Textbox(label="Timing preview", lines=14, interactive=False)
-        with gr.Row():
-            ass_file = gr.File(label="ASS")
-            srt_file = gr.File(label="SRT")
-            mp4_file = gr.File(label="Subtitled MP4")
+                captions = gr.State([])
+                seek = gr.Number(visible=False)
 
         lrclib_autocomplete.click(
             autocomplete_lrclib_fields,
             inputs=[artist, song_title, reference_youtube_url],
-            outputs=[artist, song_title, status],
+            outputs=[artist, song_title, lookup_status],
         )
         create.click(
-            create_subtitles,
+            create_subtitles_for_studio,
             inputs=[
-                video,
-                reference_file,
-                reference_youtube_url,
-                artist,
-                song_title,
-                lyrics,
-                lyric_grouping,
-                sync_source,
-                alignment_mode,
-                global_offset,
-                timing_anchors,
-                use_lrclib,
-                auto_fit_vocal_span,
-                auto_fit_mode,
-                font,
-                font_size,
-                position,
-                margin_v,
-                primary_color,
-                outline_color,
-                outline,
-                shadow,
-                model_size,
-                language,
-                separate_first,
-                burn_video,
+                video, reference_file, reference_youtube_url, artist, song_title, lyrics, lyric_grouping,
+                sync_source, alignment_mode, global_offset, timing_anchors, use_lrclib, auto_fit_vocal_span,
+                auto_fit_mode, font, font_size, position, margin_v, primary_color, outline_color, outline,
+                shadow, model_size, language, separate_first, burn_video,
             ],
-            outputs=[ass_file, srt_file, mp4_file, status, preview],
+            outputs=[ass_file, srt_file, mp4_file, preview, status, captions, filter_mode, timeline],
+        )
+        filter_mode.input(timeline_rows, inputs=[captions, filter_mode], outputs=timeline, queue=False)
+        style_inputs = [font, font_size, position, margin_v, primary_color, outline_color, outline, shadow, lyrics]
+        gr.on(
+            triggers=[component.change for component in style_inputs],
+            fn=subtitle_style_preview, inputs=style_inputs, outputs=style_preview,
+            queue=False, show_progress="hidden",
+        )
+        timeline.select(selected_timestamp, inputs=[captions, filter_mode], outputs=seek, queue=False).then(
+            fn=None, inputs=seek, outputs=None, queue=False,
+            js="""(time) => {
+                const video = document.querySelector('#studio-preview video');
+                if (video && Number.isFinite(time) && time >= 0) video.currentTime = time;
+            }""",
         )
     return demo
 
 
 if __name__ == "__main__":
-    build_app().launch(
-        server_name="127.0.0.1",
-        server_port=int(os.environ.get("BAND_LYRIC_SYNC_PORT", "7860")),
-        inbrowser=os.environ.get("BAND_LYRIC_SYNC_OPEN_BROWSER", "1") != "0",
-        show_error=True,
-        allowed_paths=[str(DATA_ROOT)],
-    )
+    if len(sys.argv) == 5 and sys.argv[1] == "--dtw-worker":
+        reference_audio, performance_audio, dtw_dir = map(Path, sys.argv[2:])
+        ref_axis, perf_axis, status = build_dtw_time_map(reference_audio, performance_audio, dtw_dir)
+        np.savez(dtw_dir / "time_map.npz", reference=ref_axis, performance=perf_axis, status=status)
+    else:
+        build_app().launch(
+            server_name="127.0.0.1",
+            server_port=int(os.environ.get("BAND_LYRIC_SYNC_PORT", "7860")),
+            inbrowser=os.environ.get("BAND_LYRIC_SYNC_OPEN_BROWSER", "1") != "0",
+            show_error=True,
+            allowed_paths=[str(DATA_ROOT)],
+            **studio_launch_options(),
+        )
