@@ -7,6 +7,45 @@ import app
 
 
 class AlignmentTests(unittest.TestCase):
+    def test_demucs_retries_on_cpu_if_intel_execution_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            audio = work / "song.wav"
+            arc_python = work / "arc" / "python.exe"
+
+            def demucs(command):
+                device = command[command.index("-d") + 1]
+                if device == "xpu":
+                    self.assertEqual(command[:2], [str(arc_python), "-I"])
+                    raise RuntimeError("XPU runtime failed")
+                destination = Path(command[command.index("-o") + 1]) / "htdemucs" / "song"
+                destination.mkdir(parents=True)
+                (destination / "vocals.wav").write_bytes(b"test")
+
+            with (
+                patch.object(app, "torch_cuda_available", return_value=False),
+                patch.object(app, "intel_demucs_python", return_value=arc_python),
+                patch.object(app, "run", side_effect=demucs) as runner,
+            ):
+                vocals, device = app.separate_vocals_with_device(audio, work)
+
+            self.assertEqual(runner.call_count, 2)
+            self.assertIn("CPU", device)
+            self.assertIn("XPU", device)
+            self.assertTrue(vocals.is_file())
+
+    def test_subtitle_encoding_uses_quick_sync_after_nvenc_fails(self):
+        with (
+            patch.object(app, "ffmpeg_has_encoder", return_value=True),
+            patch.object(app, "run", side_effect=[RuntimeError("NVENC unavailable"), None]) as runner,
+        ):
+            encoder = app.burn_subtitles(Path("input.mp4"), Path("subtitle.ass"), Path("output.mp4"))
+
+        self.assertEqual(encoder, "h264_qsv GPU")
+        self.assertIn("h264_nvenc", runner.call_args_list[0].args[0])
+        self.assertIn("h264_qsv", runner.call_args_list[1].args[0])
+        self.assertTrue(runner.call_args_list[1].args[0][5].endswith(",format=nv12"))
+
     def test_cover_uses_local_anchors_and_never_interpolates_across_an_interlude(self):
         captions = [
             app.CaptionLine(start, start + 2, display, sync_text=spoken)

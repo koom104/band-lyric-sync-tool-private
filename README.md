@@ -31,6 +31,13 @@ cd band-lyric-sync-tool
 - Whisper와 Demucs 모델은 최초 사용 시 `%LOCALAPPDATA%\BandLyricSync\cache`에 다운로드됩니다.
 - 작업 결과와 로그도 `%LOCALAPPDATA%\BandLyricSync`에 저장됩니다.
 
+## Intel Arc 가속
+
+- FFmpeg에 Intel Quick Sync 인코더가 있으면 자막 MP4 저장에 `h264_qsv`를 사용합니다. 지원되는 NVIDIA 인코더를 먼저 확인하고, 둘 다 사용할 수 없으면 CPU로 인코딩합니다.
+- 지원되는 Windows 11 Intel Arc PC에서는 소스 폴더에서 `.\install-intel-arc.ps1`을 한 번 실행한 뒤 앱을 다시 시작하면 Demucs가 Arc를 사용합니다. 이 스크립트는 기존 Python 환경과 별도로 `.venv-arc`에 PyTorch XPU를 설치합니다. [지원되는 Intel GPU와 드라이버](https://docs.pytorch.org/docs/2.8/notes/get_start_xpu.html)
+- Intel 보컬 분리 환경을 다른 위치에 설치했다면 `BAND_LYRIC_SYNC_XPU_PYTHON`에 해당 환경의 `python.exe` 절대 경로를 지정합니다. GPU에서 분리가 실패하면 CPU로 재시도합니다.
+- Intel GPU 가속은 보컬 분리와 MP4 인코딩에만 적용됩니다. Whisper 음성 인식은 NVIDIA CUDA를 사용할 수 없으면 CPU에서 실행됩니다.
+
 ## 사용 흐름
 
 1. 공연 영상 파일을 업로드합니다.
@@ -61,7 +68,7 @@ cd band-lyric-sync-tool
 - `Separate vocals first`를 켠 Reference DTW 모드는 공연 보컬을 겹치는 구간으로 두 번 강제정렬하고, 두 결과가 합의하는 가사 줄만 추가로 보정합니다.
 - 호환되는 NVIDIA GPU 및 드라이버가 있고 PyTorch에서 CUDA가 활성화되면 Demucs 보컬 분리에 GPU를 사용합니다.
 - 공연 보컬 기준점 모드의 Faster Whisper도 NVIDIA 가속을 시도합니다. GPU 실행에는 설치된 CTranslate2 버전과 맞는 CUDA, cuBLAS, cuDNN 라이브러리가 필요합니다. GPU 실행이 실패하면 CPU로 재시도합니다. [Faster Whisper GPU 요구 사항](https://github.com/SYSTRAN/faster-whisper#gpu)
-- 지원되는 NVIDIA GPU와 FFmpeg에서 `h264_nvenc`로 MP4를 인코딩하며, 실패하면 `libx264`로 재시도합니다. DTW 특징 추출과 시간 경로 계산은 CPU에서 실행합니다. 현재 구현은 AMD나 Intel GPU의 별도 가속 경로를 사용하지 않습니다.
+- DTW 특징 추출과 시간 경로 계산은 CPU에서 실행합니다.
 - 밴드 공연 음원은 악기/관객 소리 때문에 자동 싱크가 흔들릴 수 있습니다.
 - `Separate vocals first`를 켜면 Demucs로 보컬을 분리한 뒤 정렬해서 정확도가 좋아질 수 있지만 시간이 더 걸립니다.
 - 첫 사용 시 Whisper/Demucs 모델 파일을 추가로 다운로드할 수 있습니다.

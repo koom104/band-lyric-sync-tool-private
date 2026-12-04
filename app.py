@@ -396,29 +396,56 @@ def prepare_reference_audio(
     return reference_wav, source_note, lookup_artist, lookup_title
 
 
+@lru_cache(maxsize=1)
+def intel_demucs_python() -> Path | None:
+    configured = os.environ.get("BAND_LYRIC_SYNC_XPU_PYTHON")
+    python = Path(configured).expanduser() if configured else ROOT / ".venv-arc" / "Scripts" / "python.exe"
+    if not python.is_file():
+        return None
+    try:
+        enabled = run_output([
+            str(python), "-I", "-c",
+            "import torch, demucs; print(torch.xpu.is_available())",
+        ]).strip()
+    except (RuntimeError, OSError):
+        return None
+    return python if enabled == "True" else None
+
+
+def separate_vocals_with_device(audio: Path, work_dir: Path) -> tuple[Path, str]:
+    backends: list[tuple[str, list[str]]] = []
+    if torch_cuda_available():
+        backends.append(("cuda", [sys.executable]))
+    elif arc_python := intel_demucs_python():
+        backends.append(("xpu", [str(arc_python), "-I"]))
+    backends.append(("cpu", [sys.executable]))
+
+    failed_device = ""
+    for device, executable in backends:
+        out_dir = work_dir / "demucs" / device
+        try:
+            run([
+                *executable, "-m", "demucs.separate",
+                "--two-stems", "vocals", "-n", "htdemucs",
+                "-o", str(out_dir), "-d", device, str(audio),
+            ])
+            vocals = out_dir / "htdemucs" / audio.stem / "vocals.wav"
+            if not vocals.is_file() or vocals.stat().st_size == 0:
+                raise RuntimeError("Demucs did not produce vocals.wav.")
+        except (RuntimeError, OSError):
+            if device == "cpu":
+                raise
+            failed_device = device.upper()
+            continue
+        note = device.upper()
+        if failed_device:
+            note += f" ({failed_device} 실패 후 전환)"
+        return vocals, note
+    raise RuntimeError("No vocal separation backend was available.")
+
+
 def separate_vocals(audio: Path, work_dir: Path) -> Path:
-    out_dir = work_dir / "demucs"
-    device = "cuda" if torch_cuda_available() else "cpu"
-    run([
-        os.sys.executable,
-        "-m",
-        "demucs.separate",
-        "--two-stems",
-        "vocals",
-        "-n",
-        "htdemucs",
-        "-o",
-        str(out_dir),
-        "-d",
-        device,
-        str(audio),
-    ])
-    candidates = list(out_dir.glob(f"**/{audio.stem}/vocals.wav"))
-    if not candidates:
-        candidates = list(out_dir.glob("**/vocals.wav"))
-    if not candidates:
-        raise RuntimeError("Demucs finished, but vocals.wav was not found.")
-    return max(candidates, key=lambda path: path.stat().st_mtime)
+    return separate_vocals_with_device(audio, work_dir)[0]
 
 
 def parse_lrc(lyrics: str, duration: float) -> list[CaptionLine] | None:
@@ -2538,34 +2565,22 @@ def filter_escape_path(path: Path) -> str:
 
 def burn_subtitles(video: Path, ass_path: Path, output_path: Path) -> str:
     subtitle_filter = f"subtitles='{filter_escape_path(ass_path)}'"
-    if ffmpeg_has_encoder("h264_nvenc"):
+    gpu_encoders = [
+        ("h264_nvenc", subtitle_filter,
+         ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "20", "-b:v", "0"]),
+        ("h264_qsv", f"{subtitle_filter},format=nv12", ["-global_quality", "20"]),
+    ]
+    for encoder, filters, options in gpu_encoders:
+        if not ffmpeg_has_encoder(encoder):
+            continue
         try:
             run([
-                "ffmpeg",
-                "-y",
-                "-i",
-                str(video),
-                "-vf",
-                subtitle_filter,
-                "-c:v",
-                "h264_nvenc",
-                "-preset",
-                "p5",
-                "-tune",
-                "hq",
-                "-rc",
-                "vbr",
-                "-cq",
-                "20",
-                "-b:v",
-                "0",
-                "-c:a",
-                "copy",
-                str(output_path),
+                "ffmpeg", "-y", "-i", str(video), "-vf", filters,
+                "-c:v", encoder, *options, "-c:a", "copy", str(output_path),
             ])
-            return "h264_nvenc GPU"
-        except Exception:
-            pass
+            return f"{encoder} GPU"
+        except (RuntimeError, OSError):
+            continue
     run([
         "ffmpeg",
         "-y",
@@ -2675,7 +2690,8 @@ def make_cover_captions(
     vocal_audio = audio
     if separate_first:
         try:
-            vocal_audio = separate_vocals(audio, job / "performance_vocals")
+            vocal_audio, separation_device = separate_vocals_with_device(audio, job / "performance_vocals")
+            notes.append(f"보컬 분리 {separation_device}")
         except (RuntimeError, OSError) as exc:
             notes.append(f"보컬 분리 실패로 원본 음성 사용: {exc}")
     alignment_blocks = [LyricBlock(caption.text, caption.sync_text) for caption in baseline]

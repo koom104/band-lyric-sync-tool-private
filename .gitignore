@@ -1,4 +1,5 @@
 .venv/
+.venv-arc/
 jobs/
 __pycache__/
 *.py[cod]
