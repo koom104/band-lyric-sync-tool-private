@@ -1,12 +1,215 @@
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import app
 
 
 class AlignmentTests(unittest.TestCase):
+    def test_no_lrc_uses_original_draft_with_playable_and_unplaced_review_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            original = [
+                app.CaptionLine(1, 2, "one", sync_text="one"),
+                app.CaptionLine(3, 4, "two\ntranslation", sync_text="two"),
+                app.CaptionLine(4, 4, "three", sync_text="three"),
+            ]
+            report = [{"issues": []}, {"issues": ["inconsistent timing"]}, {"issues": ["invalid timing"]}]
+
+            def move(captions, *args, **kwargs):
+                return [app.replace(c, start=c.start + 2, end=c.end + 2) for c in captions], "matched"
+
+            with (
+                patch.object(app, "prepare_reference_audio", return_value=(Path("original.wav"), "original", "band", "song")),
+                patch.object(app, "ffprobe_duration", return_value=9),
+                patch.object(app, "fetch_lrclib_synced_lyrics", return_value=("", "no LRC")),
+                patch.object(app, "_estimate_untimed_alignment", return_value=(original, report, "cpu")) as force,
+                patch.object(app, "align_cover_from_untimed_lyrics") as direct,
+                patch.object(app, "extract_alignment_audio"),
+                patch.object(app, "warp_captions_with_dtw", side_effect=move),
+                patch.object(app, "_cover_vocal_audio", return_value=Path("performance.wav")),
+                patch.object(app, "transcribe_vocal_words", return_value=([], "cpu")),
+            ):
+                captions, status = app.make_cover_captions(
+                    Path("video.mp4"), "original.wav", "", "band", "song",
+                    "one\n\ntwo\ntranslation\n\nthree", "Blank-line blocks", "Line 1",
+                    True, "small", "en", False, 10, job,
+                )
+            direct.assert_not_called()
+            self.assertEqual(force.call_args.args[1], Path("original.wav"))
+            self.assertTrue(force.call_args.kwargs["draft"])
+            self.assertIn("미배치 1줄", status)
+            self.assertEqual([(c.lyric_index, c.start, c.text) for c in captions],
+                             [(1, 3, "one"), (2, 5, "two\ntranslation")])
+            self.assertIn("두 번 정렬한 시간이 다름", captions[1].review_reason)
+            lrc = (job / "original-draft.lrc").read_text(encoding="utf-8")
+            self.assertIn("[00:01.00]one", lrc)
+            self.assertIn("[00:03.00]two\ntranslation", lrc)
+            self.assertNotIn("three", lrc)
+            unplaced = app.json.loads((job / "unplaced_reference_lyrics.json").read_text(encoding="utf-8"))
+            self.assertEqual([(row["lyric_index"], row["start"]) for row in unplaced], [(3, None)])
+            review = app.timeline_rows([*(c.__dict__ for c in captions), *unplaced], "검토 필요")
+            self.assertEqual(review[-1][:4], ["3", "", "", "three"])
+            self.assertEqual(app.selected_timestamp(unplaced, "검토 필요", SimpleNamespace(index=0)), -1)
+            app.write_srt(captions, job / "review.srt")
+            self.assertIn("[검토 02]", (job / "review.srt").read_text(encoding="utf-8"))
+            app.write_ass(captions, job / "review.ass", "Test", "Arial", 48, "Bottom center",
+                          "#FFFFFF", "#000000", 2.5, 1, 70)
+            ass = (job / "review.ass").read_text(encoding="utf-8-sig")
+            self.assertIn("Style: Review,Arial,48,&H0065D8FF", ass)
+            self.assertIn(",Review,,0,0,0,,[검토 02]", ass)
+
+    def test_reference_draft_rejects_mostly_unsupported_matches(self):
+        captions = [app.CaptionLine(1, 3, "text"), app.CaptionLine(4, 6, "other")]
+        with self.assertRaisesRegex(app.gr.Error, "원곡"):
+            app._reference_draft_candidates(captions, [{"issues": ["low word evidence"]}] * 2)
+
+    def test_reference_draft_moves_an_inflated_opening_to_first_supported_word(self):
+        captions, diagnostics = app._review_reference_trial(
+            [app.LyricBlock("long word", "long word")], [
+                {"start": 2, "end": 7, "text": "long word", "words": [
+                    {"start": 2, "end": 6, "probability": 0.05},
+                    {"start": 6, "end": 7, "probability": 0.8},
+                ]},
+            ], 9,
+        )
+        self.assertEqual(captions[0].start, 6)
+        self.assertIn("stretched onset", diagnostics[0]["issues"])
+
+    def test_blank_line_blocks_ignore_invisible_placeholders(self):
+        blocks = app.split_lyric_blocks(
+            "original\npronunciation\ntranslation\n\u200b\n\ufeff\n\nnext",
+            "Blank-line blocks", "Line 1",
+        )
+        self.assertEqual([block.text for block in blocks], ["original\npronunciation\ntranslation", "next"])
+
+    def test_untimed_cover_rejects_collapsed_and_unreliable_lines(self):
+        blocks = [app.LyricBlock("First line", "First line"), app.LyricBlock("Second line", "Second line")]
+        segments = [
+            {"text": "First line", "start": 4, "end": 5, "words": [
+                {"start": 4, "end": 4, "probability": 0.95},
+                {"start": 4, "end": 5, "probability": 0.95},
+            ]},
+            {"text": "Second line", "start": 6, "end": 11, "words": [
+                {"start": 6, "end": 7, "probability": 0.8},
+                {"start": 10, "end": 11, "probability": 0.8},
+            ]},
+        ]
+        _, report = app._review_direct_alignment(blocks, segments, 15)
+        self.assertIn("uncertain opening word", report[0]["issues"])
+        self.assertIn("gap inside line", report[1]["issues"])
+
+    def test_untimed_cover_aligns_to_performance_instead_of_even_spacing(self):
+        result = [app.CaptionLine(8, 10, "First line", timing_source="forced")]
+        with (
+            patch.object(app, "_cover_vocal_audio", return_value=Path("vocals.wav")),
+            patch.object(app, "align_cover_from_untimed_lyrics", return_value=(result, "verified")) as direct,
+            patch.object(app, "align_blocks_by_activity") as approximate,
+        ):
+            captions, status = app.make_cover_captions(
+                Path("video.mp4"), None, "", "", "", "First line\n\n\u200b",
+                "Blank-line blocks", "Line 1", False, "small", "en", False, 20, Path("job"),
+            )
+        self.assertEqual(captions, result)
+        self.assertEqual(status, "verified")
+        self.assertEqual(direct.call_args.args[0], [app.LyricBlock("First line", "First line")])
+        approximate.assert_not_called()
+
+    def test_whisper_falls_back_if_cuda_fails_during_decoding(self):
+        def unavailable_cuda():
+            raise RuntimeError("CUDA runtime unavailable")
+            yield
+
+        gpu = SimpleNamespace(transcribe=lambda *a, **k: (unavailable_cuda(), None))
+        segment = SimpleNamespace(start=1, end=2, text=" test ")
+        cpu = SimpleNamespace(transcribe=lambda *a, **k: ([segment], None))
+        with (
+            patch("ctranslate2.get_cuda_device_count", return_value=1),
+            patch("faster_whisper.WhisperModel", side_effect=[gpu, cpu]) as load,
+        ):
+            recognized = app.transcribe(Path("vocals.wav"), "small", "en")
+        self.assertEqual(recognized, [app.WhisperSegment(1, 2, "test")])
+        self.assertEqual([call.kwargs["device"] for call in load.call_args_list], ["cuda", "cpu"])
+
+    def test_custom_ass_position_uses_display_aspect_and_anchor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "custom.ass"
+            app.write_ass(
+                [app.CaptionLine(1, 3, "Two lines\nTranslation")], file, "Custom style",
+                "Bahnschrift", 48, "Custom", "#FFFFFF", "#000000", 2.5, 1, 70,
+                x_percent=25, y_percent=65, anchor="7", frame_aspect=9 / 16,
+            )
+            ass = file.read_text(encoding="utf-8-sig")
+        self.assertIn("PlayResX: 608\nPlayResY: 1080", ass)
+        self.assertIn("Style: Default,Bahnschrift,48,", ass)
+        self.assertIn(",7,28,28,70,1", ass)
+        self.assertIn(r"{\pos(152.00,702.00)}Two lines\NTranslation", ass)
+
+    def test_style_preview_uses_the_same_custom_anchor(self):
+        preview = app.subtitle_style_preview(
+            "Bahnschrift", 48, "Custom", 70, "#FFFFFF", "#000000", 2.5, 1, "Test",
+            25, 65, "7", 9 / 16,
+        )
+        self.assertIn("--aspect:0.5625;--x:25.0%;--y:65.0%;--shift-x:0%;--shift-y:0%", preview)
+        self.assertIn("font-family:&quot;Bahnschrift&quot;", preview)
+        self.assertEqual(app.subtitle_placement("Custom", 70, -10, 110, "12"), (2, 0, 100))
+
+    def test_video_aspect_accounts_for_phone_rotation(self):
+        response = '{"streams":[{"width":1920,"height":1080,"side_data_list":[{"rotation":-90}]}]}'
+        with patch.object(app, "run_output", return_value=response):
+            self.assertAlmostEqual(app.subtitle_frame_aspect("phone.mp4"), 9 / 16)
+
+    def test_openvino_words_are_used_without_fabricated_confidence(self):
+        audio = Path("vocals.wav")
+        words = [app.VocalWord(3, 4, "Follow the road", None)]
+        with patch.object(app, "_openvino_vocal_words", return_value=words) as recognize:
+            self.assertEqual(app.transcribe_vocal_words(audio, "small", "en", "openvino"),
+                             (words, "Intel Arc GPU (OpenVINO)"))
+        recognize.assert_called_once_with(audio, "small", "en")
+        matched = app.align_cover_vocal_anchors([app.CaptionLine(2, 5, "Follow the road")], words, 10)
+        rejected = app.align_cover_vocal_anchors([app.CaptionLine(2, 5, "Follow my road")], words, 10)
+        self.assertEqual(matched[0].timing_source, "vocal")
+        self.assertEqual(rejected[0].start, 2)
+
+    def test_openvino_failure_falls_back_to_faster_whisper(self):
+        word = SimpleNamespace(start=2, end=3, word="test", probability=0.8)
+        model = SimpleNamespace(transcribe=lambda *a, **k: ([SimpleNamespace(no_speech_prob=0.1, words=[word])], None))
+        with (
+            patch.object(app, "_openvino_vocal_words", side_effect=RuntimeError("GPU unavailable")),
+            patch("ctranslate2.get_cuda_device_count", return_value=0),
+            patch("faster_whisper.WhisperModel", return_value=model) as load,
+        ):
+            words, backend = app.transcribe_vocal_words(Path("vocals.wav"), "small", "en", "openvino")
+        self.assertEqual(words, [app.VocalWord(2, 3, "test", 0.8)])
+        self.assertIn("CPU", backend)
+        self.assertIn("OpenVINO", backend)
+        load.assert_called_once_with("small", device="cpu", compute_type="int8")
+
+    def test_stop_cancels_only_the_calling_session(self):
+        first, second = Event(), Event()
+        with (
+            patch.dict(app._active_subtitle_jobs, {"first": first, "second": second}, clear=True),
+            patch.object(app.gr, "Info"),
+        ):
+            app.stop_subtitle_job(SimpleNamespace(session_hash="second"))
+        self.assertFalse(first.is_set())
+        self.assertTrue(second.is_set())
+
+    def test_cancelled_subtitle_job_leaves_previous_results_alone(self):
+        def cancel(_args, stopped):
+            stopped.set()
+            return None
+
+        request = SimpleNamespace(session_hash="cancel-test")
+        with patch.object(app, "_run_subtitle_worker", side_effect=cancel):
+            result = app.create_subtitles_for_studio(request)
+        self.assertIn("중단", result[4])
+        self.assertTrue(all(value == app.gr.skip() for index, value in enumerate(result) if index != 4))
+        self.assertNotIn(request.session_hash, app._active_subtitle_jobs)
+
     def test_demucs_retries_on_cpu_if_intel_execution_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)

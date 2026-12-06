@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import csv
 import hashlib
 import html
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,15 +21,54 @@ from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
+from threading import Event, Lock
+from types import MethodType
 from typing import Iterable
 
 os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+_cuda_dll_directory = None
+if (
+    os.name == "nt"
+    and sys.argv[1:2] in (["--subtitle-worker"], ["--vocal-timing-worker"])
+    and (cuda_library_path := os.environ.get("BAND_LYRIC_SYNC_CUDA_DLL_DIR"))
+):
+    try:
+        # Fix the packaged worker's native library load order before Gradio imports.
+        import ctranslate2
+
+        if ctranslate2.get_cuda_device_count():
+            _cuda_dll_directory = os.add_dll_directory(cuda_library_path)
+            os.environ["PATH"] = cuda_library_path + os.pathsep + os.environ.get("PATH", "")
+    except (ImportError, RuntimeError, OSError):
+        pass
+
+
+def _preload_vocal_model(model_size: str):
+    import ctranslate2
+    from faster_whisper import WhisperModel
+
+    try:
+        if ctranslate2.get_cuda_device_count():
+            return WhisperModel(model_size, device="cuda", compute_type="float16"), "cuda"
+    except (RuntimeError, OSError, ValueError):
+        pass
+    return WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=2), "cpu"
+
+
+_preloaded_vocal_model = None
+_preloaded_vocal_device = None
+_vocal_worker_startup_error = None
+if len(sys.argv) == 4 and sys.argv[1] == "--vocal-timing-worker":
+    try:
+        # The Windows runtime must load CTranslate2 before Gradio's native dependencies.
+        model_size = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))["arguments"]["model_size"]
+        _preloaded_vocal_model, _preloaded_vocal_device = _preload_vocal_model(model_size)
+    except (ImportError, KeyError, RuntimeError, OSError, ValueError) as exc:
+        _vocal_worker_startup_error = str(exc)
 
 import gradio as gr
 import numpy as np
-
-
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 ROOT = Path(__file__).resolve().parent
 _configured_data_root = os.environ.get("BAND_LYRIC_SYNC_DATA_DIR", "").strip()
@@ -40,6 +81,9 @@ else:
 JOBS = DATA_ROOT / "jobs"
 JOBS.mkdir(parents=True, exist_ok=True)
 COVER_MODE = "Cover vocal anchors"
+DEFAULT_FRAME_ASPECT = 16 / 9
+ASS_HEIGHT = 1080
+PRESET_ALIGNMENTS = {"Bottom center": 2, "Middle center": 5, "Top center": 8}
 
 
 @dataclass
@@ -50,6 +94,8 @@ class CaptionLine:
     score: float = 1.0
     sync_text: str = ""
     timing_source: str = ""
+    review_reason: str = ""
+    lyric_index: int = 0
 
 
 @dataclass
@@ -64,7 +110,7 @@ class VocalWord:
     start: float
     end: float
     text: str
-    probability: float
+    probability: float | None
 
 
 @dataclass(frozen=True)
@@ -170,6 +216,26 @@ def ffprobe_duration(media: Path) -> float:
 
 def extract_audio(video: Path, wav: Path) -> None:
     run(["ffmpeg", "-y", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", str(wav)])
+
+
+def subtitle_frame_aspect(video_file: object) -> float:
+    video = resolve_uploaded_path(video_file)
+    if video is None:
+        return DEFAULT_FRAME_ASPECT
+    try:
+        info = json.loads(run_output([
+            "ffprobe", "-v", "error", "-select_streams", "V:0",
+            "-show_entries", "stream=width,height,sample_aspect_ratio:stream_side_data=rotation",
+            "-of", "json", str(video),
+        ]))["streams"][0]
+        aspect = info["width"] / info["height"]
+        if sar := re.fullmatch(r"([1-9]\d*):([1-9]\d*)", info.get("sample_aspect_ratio", "")):
+            aspect *= int(sar[1]) / int(sar[2])
+        if any(float(item.get("rotation", 0)) % 180 == 90 for item in info.get("side_data_list", [])):
+            aspect = 1 / aspect
+        return aspect if 0.1 <= aspect <= 10 else DEFAULT_FRAME_ASPECT
+    except (OSError, RuntimeError, ValueError, IndexError, KeyError, ZeroDivisionError):
+        return DEFAULT_FRAME_ASPECT
 
 
 def extract_alignment_audio(media: Path, wav: Path) -> None:
@@ -771,6 +837,10 @@ def choose_sync_text(display_text: str, sync_source: str) -> str:
 
 def split_lyric_blocks(lyrics: str, grouping: str, sync_source: str) -> list[LyricBlock]:
     cleaned = re.sub(r"\[[^\]]+\]", "", lyrics).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "\n".join(
+        line if any(char.isprintable() and not char.isspace() for char in line) else ""
+        for line in cleaned.split("\n")
+    )
     if grouping == "Every non-empty line":
         texts = [line.strip() for line in cleaned.split("\n") if line.strip()]
         return [LyricBlock(text=text, sync_text=choose_sync_text(text, sync_source)) for text in texts]
@@ -891,30 +961,32 @@ def transcribe(
     language: str,
     initial_prompt: str = "",
 ) -> list[WhisperSegment]:
+    import ctranslate2
     from faster_whisper import WhisperModel
 
-    compute_type = "float16"
-    device = "cuda"
-    try:
+    def recognize(device: str, compute_type: str) -> list[WhisperSegment]:
         model = WhisperModel(model_size, device=device, compute_type=compute_type)
-    except Exception:
-        model = WhisperModel(model_size, device="cpu", compute_type="int8")
+        segments, _info = model.transcribe(
+            str(audio),
+            language=language if language != "auto" else None,
+            vad_filter=True,
+            beam_size=5,
+            word_timestamps=False,
+            condition_on_previous_text=True,
+            initial_prompt=initial_prompt[:1600] or None,
+        )
+        return [
+            WhisperSegment(start=float(seg.start), end=float(seg.end), text=seg.text.strip())
+            for seg in segments
+            if seg.text and seg.text.strip()
+        ]
 
-    segments, _info = model.transcribe(
-        str(audio),
-        language=language if language != "auto" else None,
-        vad_filter=True,
-        beam_size=5,
-        word_timestamps=False,
-        condition_on_previous_text=True,
-        initial_prompt=initial_prompt[:1600] or None,
-    )
-    result = [
-        WhisperSegment(start=float(seg.start), end=float(seg.end), text=seg.text.strip())
-        for seg in segments
-        if seg.text and seg.text.strip()
-    ]
-    return result
+    try:
+        if ctranslate2.get_cuda_device_count():
+            return recognize("cuda", "float16")
+    except (RuntimeError, OSError, ValueError):
+        pass
+    return recognize("cpu", "int8")
 
 
 def distribute_blocks(blocks: list[LyricBlock], duration: float) -> list[CaptionLine]:
@@ -932,14 +1004,42 @@ def distribute_blocks(blocks: list[LyricBlock], duration: float) -> list[Caption
     return captions
 
 
+def _openvino_vocal_words(audio: Path, model_size: str, language: str) -> list[VocalWord]:
+    configured = os.environ.get("BAND_LYRIC_SYNC_OPENVINO_PYTHON")
+    python = Path(configured).expanduser() if configured else ROOT / ".venv-openvino" / "Scripts" / "python.exe"
+    if not python.is_file():
+        raise RuntimeError("OpenVINO 환경이 설치되어 있지 않습니다.")
+    raw = run_output([
+        str(python), "-I", str(ROOT / "openvino_asr.py"), str(audio), model_size, language,
+        str(DATA_ROOT / "cache" / "openvino-whisper"),
+    ])
+    return [VocalWord(float(start), float(end), text, None) for start, end, text in json.loads(raw)]
+
+
 def transcribe_vocal_words(
-    audio: Path, model_size: str, language: str
+    audio: Path, model_size: str, language: str, backend: str = "faster-whisper"
 ) -> tuple[list[VocalWord], str]:
+    fallback_note = ""
+    if backend == "openvino":
+        try:
+            if words := _openvino_vocal_words(audio, model_size, language):
+                return words, "Intel Arc GPU (OpenVINO)"
+            fallback_note = " (OpenVINO 단어 타임스탬프 없음)"
+        except (RuntimeError, OSError, ValueError):
+            fallback_note = " (OpenVINO 실패 후 전환)"
+    if _needs_vocal_timing_worker():
+        payload = _run_vocal_timing_worker("recognize", {
+            "audio": str(audio), "model_size": model_size, "language": language, "backend": "faster-whisper",
+        })
+        return [VocalWord(**row) for row in payload["words"]], payload["device"] + fallback_note
+
     import ctranslate2
     from faster_whisper import WhisperModel
 
     def recognize(device: str, compute_type: str) -> list[VocalWord]:
-        model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        model = _preloaded_vocal_model
+        if model is None:
+            model = WhisperModel(model_size, device=device, compute_type=compute_type)
         segments, _ = model.transcribe(
             str(audio),
             language=None if language == "auto" else language,
@@ -955,13 +1055,15 @@ def transcribe_vocal_words(
             for word in (segment.words or [])
         ]
 
+    if _preloaded_vocal_device:
+        return recognize(_preloaded_vocal_device, ""), _preloaded_vocal_device.upper() + fallback_note
     try:
         if ctranslate2.get_cuda_device_count():
-            return recognize("cuda", "float16"), "CUDA"
+            return recognize("cuda", "float16"), "CUDA" + fallback_note
     except (RuntimeError, OSError, ValueError):
         # Missing CUDA libraries or a device error may only appear during iteration.
         pass
-    return recognize("cpu", "int8"), "CPU"
+    return recognize("cpu", "int8"), "CPU" + fallback_note
 
 
 def align_cover_vocal_anchors(
@@ -977,7 +1079,8 @@ def align_cover_vocal_anchors(
         (
             (word, normalize_for_lyric_match(word.text))
             for word in words
-            if 0 <= word.start < word.end <= duration and word.probability >= 0.15
+            if 0 <= word.start < word.end <= duration
+            and (word.probability is None or word.probability >= 0.15)
         ),
         key=lambda item: item[0].start,
     )
@@ -995,6 +1098,7 @@ def align_cover_vocal_anchors(
         for begin in range(first, last):
             joined = ""
             probability = 0.0
+            confidence_known = True
             first_word = transcript[begin][0]
             start = first_word.start
             if activity and first_word.end - start >= 0.75:
@@ -1019,12 +1123,17 @@ def align_cover_vocal_anchors(
                 joined += text
                 if len(joined) > len(phrase) * 1.25:
                     break
-                probability += word.probability
+                if word.probability is None:
+                    confidence_known = False
+                else:
+                    probability += word.probability
                 if len(joined) < len(phrase) * 0.8 or end - start < 0.16:
                     continue
                 score = SequenceMatcher(None, phrase, joined, autojunk=False).ratio()
                 confidence = probability / (offset - begin + 1)
-                if score < (1.0 if len(phrase) < 8 else 0.86) or confidence < 0.45:
+                # OpenVINO has no word confidence; require a closer lyric match instead.
+                min_score = 1.0 if len(phrase) < 8 else (0.86 if confidence_known else 0.94)
+                if score < min_score or (confidence_known and confidence < 0.45):
                     continue
                 if not (joined.startswith(phrase[:2]) and joined.endswith(phrase[-2:])):
                     continue
@@ -1831,7 +1940,7 @@ def warp_captions_with_dtw(
             end = min(end, starts[idx + 1] - 0.04)
         if end <= start:
             raise gr.Error(f"DTW produced an invalid subtitle interval at block {idx + 1}.")
-        warped.append(CaptionLine(start, end, caption.text, caption.score, caption.sync_text))
+        warped.append(replace(caption, start=start, end=end))
     return warped, status
 
 
@@ -2511,6 +2620,51 @@ def ass_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
 
 
+def subtitle_font_name(font: str | None) -> str:
+    return re.sub(r"[,\x00-\x1f]", " ", font or "").strip() or "Malgun Gothic"
+
+
+@lru_cache(maxsize=1)
+def installed_subtitle_fonts() -> tuple[str, ...]:
+    fallback = ("Malgun Gothic", "Segoe UI", "Arial", "Yu Gothic")
+    try:
+        if os.name == "nt":
+            powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            script = """
+                [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                Add-Type -AssemblyName System.Drawing
+                $fonts = [System.Drawing.Text.InstalledFontCollection]::new()
+                try { ConvertTo-Json -InputObject @($fonts.Families | ForEach-Object { $_.Name }) -Compress }
+                finally { $fonts.Dispose() }
+            """
+            raw = json.loads(run_output([
+                str(powershell), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script,
+            ]))
+        else:
+            raw = re.split(r"[,\n]", run_output(["fc-list", "--format=%{family}\n"]))
+        names = {name.strip().casefold(): name.strip() for name in raw if name.strip() and not name.startswith("@")}
+        return tuple(names[key] for key in sorted(names)) or fallback
+    except (OSError, RuntimeError, ValueError):
+        return fallback
+
+
+def subtitle_placement(
+    position: str, margin_v: float, x_percent: float, y_percent: float, anchor: str,
+) -> tuple[int, float, float]:
+    if position == "Custom":
+        alignment = int(anchor) if re.fullmatch(r"[1-9]", str(anchor)) else 2
+        return alignment, max(0, min(100, float(x_percent))), max(0, min(100, float(y_percent)))
+    alignment = PRESET_ALIGNMENTS.get(position, 2)
+    margin_percent = float(margin_v) * 100 / ASS_HEIGHT
+    return alignment, 50.0, {2: 100 - margin_percent, 5: 50.0, 8: margin_percent}[alignment]
+
+
+def caption_export_text(caption: CaptionLine, index: int) -> str:
+    if not caption.review_reason:
+        return caption.text
+    return f"[검토 {caption.lyric_index or index:02}]\n{caption.text}"
+
+
 def write_ass(
     captions: list[CaptionLine],
     out_path: Path,
@@ -2523,28 +2677,44 @@ def write_ass(
     outline: float,
     shadow: float,
     margin_v: int,
+    x_percent: float = 50,
+    y_percent: float = 90,
+    anchor: str = "2",
+    frame_aspect: float = DEFAULT_FRAME_ASPECT,
 ) -> None:
-    alignment = {"Bottom center": 2, "Middle center": 5, "Top center": 8}[position]
-    font = re.sub(r"[,\r\n]", " ", font).strip() or "Malgun Gothic"
+    alignment, x, y = subtitle_placement(position, margin_v, x_percent, y_percent, anchor)
+    width = round(ASS_HEIGHT * frame_aspect)
+    margin_h = round(width * 90 / 1920)
+    placement = rf"{{\pos({width * x / 100:.2f},{ASS_HEIGHT * y / 100:.2f})}}" if position == "Custom" else ""
+    font = subtitle_font_name(font)
     title = " ".join(title.splitlines())
+    style_tail = (
+        f",&H000000FF,{ass_color(outline_color)},&H88000000,0,0,0,0,100,100,0,0,1,"
+        f"{outline},{shadow},{alignment},{margin_h},{margin_h},{margin_v},1"
+    )
+    styles = [f"Style: Default,{font},{font_size},{ass_color(primary_color)}{style_tail}"]
+    if any(caption.review_reason for caption in captions):
+        styles.append(f"Style: Review,{font},{font_size},{ass_color('#FFD865')}{style_tail}")
+    style_rows = "\n".join(styles)
     header = f"""[Script Info]
 Title: {title}
 ScriptType: v4.00+
 WrapStyle: 0
 ScaledBorderAndShadow: yes
-PlayResX: 1920
-PlayResY: 1080
+PlayResX: {width}
+PlayResY: {ASS_HEIGHT}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font},{font_size},{ass_color(primary_color)},&H000000FF,{ass_color(outline_color)},&H88000000,0,0,0,0,100,100,0,0,1,{outline},{shadow},{alignment},90,90,{margin_v},1
+{style_rows}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [
-        f"Dialogue: 0,{ass_time(c.start)},{ass_time(c.end)},Default,,0,0,0,,{ass_escape(c.text)}"
-        for c in captions
+        f"Dialogue: 0,{ass_time(c.start)},{ass_time(c.end)},{'Review' if c.review_reason else 'Default'},"
+        f",0,0,0,,{placement}{ass_escape(caption_export_text(c, index))}"
+        for index, c in enumerate(captions, 1)
     ]
     out_path.write_text(header + "\n".join(lines) + "\n", encoding="utf-8-sig")
 
@@ -2552,7 +2722,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 def write_srt(captions: list[CaptionLine], out_path: Path) -> None:
     chunks = []
     for idx, caption in enumerate(captions, start=1):
-        chunks.append(f"{idx}\n{srt_time(caption.start)} --> {srt_time(caption.end)}\n{caption.text}\n")
+        text = caption_export_text(caption, idx)
+        chunks.append(f"{idx}\n{srt_time(caption.start)} --> {srt_time(caption.end)}\n{text}\n")
     out_path.write_text("\n".join(chunks), encoding="utf-8")
 
 
@@ -2613,6 +2784,288 @@ def parse_cover_lrc(lyrics: str, sync_source: str) -> list[CaptionLine]:
     ]
 
 
+def _cover_vocal_audio(video: Path, job: Path, separate_first: bool, notes: list[str]) -> Path:
+    audio = job / "audio.wav"
+    extract_audio(video, audio)
+    if separate_first:
+        try:
+            vocals, device = separate_vocals_with_device(audio, job / "performance_vocals")
+            notes.append(f"보컬 분리 {device}")
+            return vocals
+        except (RuntimeError, OSError) as exc:
+            notes.append(f"보컬 분리 실패로 원본 음성 사용: {exc}")
+    return audio
+
+
+def _review_direct_alignment(
+    blocks: list[LyricBlock], segments: list[dict], duration: float,
+) -> tuple[list[CaptionLine], list[dict]]:
+    if len(blocks) != len(segments):
+        raise gr.Error(f"가사 {len(blocks)}줄 중 {len(segments)}줄만 정렬되어 자동 생성을 중단했습니다.")
+    captions = []
+    diagnostics = []
+    for index, (block, segment) in enumerate(zip(blocks, segments)):
+        words = segment.get("words") or []
+        start, end = float(segment["start"]), float(segment["end"])
+        mean_probability = sum(float(word.get("probability") or 0) for word in words) / max(1, len(words))
+        collapsed = sum(float(word["end"]) - float(word["start"]) < 0.04 for word in words)
+        reasons = []
+        expected = normalize_for_lyric_match(block.sync_text)
+        if not expected or expected != normalize_for_lyric_match(segment["text"]):
+            reasons.append("text mismatch")
+        if not 0 <= start < end <= duration + 0.05 or end - start < 0.12:
+            reasons.append("invalid timing")
+        if not words or mean_probability < 0.25 or collapsed / len(words) > 0.25:
+            reasons.append("low word evidence")
+        if any(float(right["start"]) - float(left["end"]) > 2.5 for left, right in zip(words, words[1:])):
+            reasons.append("gap inside line")
+        if end - start > max(8.0, len(expected) * 0.65):
+            reasons.append("overlong line")
+        if index == 0 and words and (
+            float(words[0].get("probability") or 0) < 0.20
+            or float(words[0]["end"]) - float(words[0]["start"]) < 0.04
+        ):
+            reasons.append("uncertain opening word")
+        if index and start < float(segments[index - 1]["end"]) - 0.06:
+            reasons.append("overlap")
+        diagnostics.append({
+            "line": index + 1, "start": start, "end": end,
+            "word_probability": mean_probability, "issues": reasons,
+        })
+        captions.append(CaptionLine(start, min(duration, end), block.text,
+                                    mean_probability, block.sync_text, "forced"))
+    return captions, diagnostics
+
+
+def _review_reference_trial(
+    blocks: list[LyricBlock], segments: list[dict], duration: float,
+) -> tuple[list[CaptionLine], list[dict]]:
+    adjusted = set()
+    cleaned = []
+    for index, segment in enumerate(segments):
+        words = segment.get("words") or []
+        if words and float(words[0]["end"]) - float(words[0]["start"]) > 2.5:
+            onset = next((float(word["start"]) for word in words if
+                          0.045 <= float(word["end"]) - float(word["start"]) <= 2.5
+                          and float(word.get("probability") or 0) >= 0.18), None)
+            if onset is not None and onset - float(segment["start"]) > 0.65:
+                segment = {**segment, "start": onset}
+                adjusted.add(index)
+        cleaned.append(segment)
+    captions, diagnostics = _review_direct_alignment(blocks, cleaned, duration)
+    for index in adjusted:
+        diagnostics[index]["issues"].append("stretched onset")
+    return captions, diagnostics
+
+
+def _estimate_untimed_alignment(
+    blocks: list[LyricBlock], audio: Path, job: Path, duration: float, model_size: str, language: str,
+    *, draft: bool = False,
+) -> tuple[list[CaptionLine], list[dict], str]:
+    if _needs_vocal_timing_worker():
+        payload = _run_vocal_timing_worker("estimate", {
+            "blocks": [block.__dict__ for block in blocks], "audio": str(audio), "job": str(job),
+            "duration": duration, "model_size": model_size, "language": language, "draft": draft,
+        })
+        return [CaptionLine(**row) for row in payload["captions"]], payload["diagnostics"], payload["device"]
+
+    import ctranslate2
+    from faster_whisper import WhisperModel
+    from faster_whisper.audio import decode_audio
+
+    align_language = infer_lyric_language(blocks, language)
+    if not align_language:
+        raise gr.Error("시간 정보가 없는 가사는 보컬 언어를 지정해야 정렬할 수 있습니다.")
+    samples = decode_audio(str(audio))
+    text = "\n".join(" ".join(block.sync_text.split()) for block in blocks)
+    deadline = time.monotonic() + min(720, max(90, (3 if draft else 2) * duration))
+
+    def check_time(*_):
+        if time.monotonic() > deadline:
+            raise TimeoutError("가사 정렬 제한 시간을 넘었습니다.")
+
+    def align(model, verification: bool = False) -> list[dict]:
+        aligned = model.align(
+            samples, text, language=align_language, original_split=True, regroup=False,
+            token_step=80 if verification else 100, fast_mode=verification,
+            nonspeech_skip=2.0, failure_threshold=0.45, progress_callback=check_time, verbose=None,
+        )
+        return aligned.to_dict()["segments"] if aligned else []
+
+    def check_opening(model, caption: CaptionLine) -> CaptionLine:
+        window_start = max(0.0, caption.start - 10)
+        clip = samples[round(window_start * 16000):round((caption.end + 2.5) * 16000)]
+        segments, _ = model.transcribe_original(
+            clip, language=align_language, word_timestamps=True, vad_filter=False,
+            condition_on_previous_text=False,
+        )
+        words = [
+            VocalWord(word.start + window_start, word.end + window_start, word.word, word.probability)
+            for segment in segments if segment.no_speech_prob < 0.6
+            for word in (segment.words or [])
+        ]
+        return align_cover_vocal_anchors([caption], words, duration)[0]
+
+    if _preloaded_vocal_device:
+        device_options = [(_preloaded_vocal_device, "")]
+    else:
+        device_options = [("cpu", "int8")]
+        try:
+            if ctranslate2.get_cuda_device_count():
+                device_options.insert(0, ("cuda", "float16"))
+        except (RuntimeError, OSError):
+            pass
+    for device, compute_type in device_options:
+        try:
+            # Initialize CTranslate2 before stable-ts brings in PyTorch's native libraries.
+            model = _preloaded_vocal_model
+            if model is None:
+                model = WhisperModel(
+                    model_size, device=device, compute_type=compute_type,
+                    cpu_threads=min(4, os.cpu_count() or 1),
+                )
+            from stable_whisper.alignment import align as stable_align
+
+            model.model_size_or_path = model_size
+            model.transcribe_original = model.transcribe
+            model.align = MethodType(stable_align, model)
+            segments = align(model)
+            if draft:
+                captions, diagnostics = _review_reference_trial(blocks, segments, duration)
+                verified = align(model, True)
+                if len(verified) == len(segments):
+                    check_captions, checks = _review_reference_trial(blocks, verified, duration)
+                    unusable = {"invalid timing", "text mismatch"}
+                    for index, (primary, check) in enumerate(zip(diagnostics, checks)):
+                        if (unusable & set(primary["issues"])) and not (unusable & set(check["issues"])):
+                            captions[index] = check_captions[index]
+                            diagnostics[index] = {**check, "issues": [*check["issues"], "inconsistent timing"]}
+                        elif check["issues"] or max(
+                            abs(primary[key] - check[key]) for key in ("start", "end")
+                        ) > 0.9:
+                            primary["issues"].append("inconsistent timing")
+                else:
+                    for candidate in diagnostics:
+                        candidate["issues"].append("inconsistent timing")
+                break
+            captions, diagnostics = _review_direct_alignment(blocks, segments, duration)
+            if diagnostics[0]["issues"] == ["uncertain opening word"] and not any(
+                item["issues"] for item in diagnostics[1:]
+            ):
+                opening = check_opening(model, captions[0])
+                if opening.timing_source == "vocal" and abs(opening.end - captions[0].end) <= 1:
+                    captions[0] = replace(captions[0], start=opening.start)
+                    diagnostics[0].update(start=opening.start, issues=[], opening="independent transcript match")
+            if not any(item["issues"] for item in diagnostics):
+                verified = align(model, True)
+                for index, candidate in enumerate(diagnostics):
+                    if len(verified) != len(segments) or max(
+                        abs(candidate[key] - verified[index][key]) for key in ("start", "end")
+                    ) > 1:
+                        candidate["issues"].append("inconsistent timing")
+            break
+        except TimeoutError as exc:
+            raise gr.Error(str(exc)) from exc
+        except (RuntimeError, OSError, ValueError) as exc:
+            if device == "cpu" or _preloaded_vocal_device:
+                raise gr.Error(f"가사 원문 정렬에 실패했습니다: {exc}") from exc
+    diagnostic_file = "original_alignment.json" if draft else "direct_alignment.json"
+    (job / diagnostic_file).write_text(
+        json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding="utf-8",
+    )
+    return captions, diagnostics, device
+
+
+def align_cover_from_untimed_lyrics(
+    blocks: list[LyricBlock], audio: Path, job: Path, duration: float, model_size: str, language: str,
+) -> tuple[list[CaptionLine], str]:
+    captions, diagnostics, device = _estimate_untimed_alignment(blocks, audio, job, duration, model_size, language)
+    uncertain = [item for item in diagnostics if item["issues"]]
+    if uncertain:
+        numbers = ", ".join(str(item["line"]) for item in uncertain[:6])
+        raise gr.Error(
+            f"가사 원문을 영상에 맞췄지만 {len(uncertain)}/{len(blocks)}줄의 시작·종료를 신뢰할 수 없어 "
+            f"자동 내보내기를 중단했습니다. 첫 소절 후보 {captions[0].start:.2f}초, 검토할 줄: {numbers}."
+        )
+    captions = [
+        replace(caption, end=min(caption.end, captions[index + 1].start))
+        if index + 1 < len(captions) else caption
+        for index, caption in enumerate(captions)
+    ]
+    validate_caption_sequence(captions, len(blocks))
+    return captions, f"가사 원문 정렬 {len(captions)}/{len(blocks)}줄 · 두 번 검증 ({model_size}, {device.upper()})"
+
+
+REFERENCE_REVIEW_REASONS = {
+    "text mismatch": "가사 일치 근거 부족",
+    "invalid timing": "타임스탬프 없음",
+    "low word evidence": "원곡 단어 근거 부족",
+    "gap inside line": "줄 중간 긴 간격",
+    "overlong line": "가사에 비해 표시 시간이 김",
+    "uncertain opening word": "첫 발성 확인 필요",
+    "overlap": "인접 줄과 시간이 겹침",
+    "stretched onset": "길게 잡힌 앞 단어의 시작이 불확실",
+    "inconsistent timing": "두 번 정렬한 시간이 다름",
+}
+
+
+def _reference_draft_candidates(
+    candidates: list[CaptionLine], diagnostics: list[dict],
+) -> tuple[list[CaptionLine], list[dict]]:
+    usable = []
+    unplaced = []
+    supported = 0
+    for index, (caption, diagnostic) in enumerate(zip(candidates, diagnostics, strict=True), 1):
+        issues = set(diagnostic["issues"])
+        reason = " · ".join(REFERENCE_REVIEW_REASONS[key] for key in REFERENCE_REVIEW_REASONS if key in issues)
+        if issues & {"invalid timing", "text mismatch"} or (
+            usable and caption.start < usable[-1].start + 0.16
+        ):
+            unplaced.append({"lyric_index": index, "text": caption.text, "start": None, "end": None,
+                             "review_reason": reason or "앞 줄과 시작 시각이 겹쳐 배치하지 않음"})
+            continue
+        if not issues & {"low word evidence", "gap inside line"}:
+            supported += 1
+        if usable and caption.start < usable[-1].end:
+            prev = usable[-1]
+            usable[-1] = replace(prev, end=caption.start - 0.02,
+                                  review_reason=prev.review_reason or "다음 줄 시작에 맞춰 종료 시간을 줄임")
+        end = min(caption.end, caption.start + 8) if "overlong line" in issues else caption.end
+        usable.append(replace(caption, lyric_index=index, end=end, review_reason=reason))
+
+    if not usable or supported * 2 < len(candidates):
+        raise gr.Error("원곡에서 가사를 확인할 수 있는 줄이 너무 적습니다. 곡과 버전이 맞는 원곡을 확인하세요.")
+    validate_caption_sequence(usable, len(usable))
+    return usable, unplaced
+
+
+def _write_reference_draft_lrc(path: Path, captions: list[CaptionLine], artist: str, title: str) -> None:
+    def stamp(seconds: float) -> str:
+        minute, rest = divmod(round(seconds * 100), 6000)
+        second, centisecond = divmod(rest, 100)
+        return f"[{minute:02}:{second:02}.{centisecond:02}]"
+
+    rows = [f"[ti:{' '.join(title.splitlines())}]", f"[ar:{' '.join(artist.splitlines())}]"]
+    for index, caption in enumerate(captions):
+        rows.append(stamp(caption.start) + caption.text)
+        if index + 1 == len(captions) or captions[index + 1].start - caption.end >= 0.8:
+            rows.append(stamp(caption.end))
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def _write_reference_review_csv(path: Path, captions: list[CaptionLine], unplaced: list[dict]) -> None:
+    entries = sorted([*(caption.__dict__ for caption in captions), *unplaced], key=lambda row: row["lyric_index"])
+    with path.open("w", encoding="utf-8-sig", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow(["번호", "공연 시작", "공연 종료", "가사", "검토 사유"])
+        for row in entries:
+            writer.writerow([
+                row["lyric_index"], *(
+                    srt_time(row[key]) if row[key] is not None else "" for key in ("start", "end")
+                ), row["text"], row["review_reason"],
+            ])
+
+
 def make_cover_captions(
     video: Path,
     reference_file: object,
@@ -2628,9 +3081,12 @@ def make_cover_captions(
     separate_first: bool,
     duration: float,
     job: Path,
+    asr_backend: str = "faster-whisper",
 ) -> tuple[list[CaptionLine], str]:
     reference_audio = None
     reference_duration = None
+    original_draft = None
+    unplaced = []
     notes = []
     if reference_file or reference_youtube_url.strip():
         reference_audio, note, artist, song_title = prepare_reference_audio(
@@ -2658,16 +3114,31 @@ def make_cover_captions(
         if lrc:
             baseline, _, _ = align_blocks_to_lrc(blocks, lrc, reference_duration or 24 * 3600)
         elif reference_audio is not None and reference_duration is not None:
-            baseline, _, _, note = align_blocks_to_reference_without_lrc(
-                blocks, reference_audio, job, reference_duration, model_size, language, separate_first
+            reference_vocals = reference_audio
+            if separate_first:
+                try:
+                    reference_vocals, device = separate_vocals_with_device(
+                        reference_audio, job / "original_vocals",
+                    )
+                    notes.append(f"원곡 보컬 분리 {device}")
+                except (RuntimeError, OSError):
+                    notes.append("원곡 보컬을 분리하지 못해 원곡 믹스로 분석")
+            candidates, diagnostics, device = _estimate_untimed_alignment(
+                blocks, reference_vocals, job, reference_duration, model_size, language, draft=True,
             )
-            baseline = [replace(caption, sync_text=block.sync_text) for caption, block in zip(baseline, blocks)]
-            notes.append(note)
+            original_draft, unplaced = _reference_draft_candidates(candidates, diagnostics)
+            baseline = original_draft
+            notes.append(f"원곡 LRC 초안 {len(baseline)}/{len(blocks)}줄 ({model_size}, {device.upper()})")
         else:
-            raise gr.Error("시간이 있는 LRC를 붙여넣거나 원곡 파일 또는 링크를 추가하세요.")
+            vocal_audio = _cover_vocal_audio(video, job, separate_first, notes)
+            captions, note = align_cover_from_untimed_lyrics(
+                blocks, vocal_audio, job, duration, model_size, language
+            )
+            return captions, " / ".join([note, *notes])
 
     validate_caption_sequence(baseline, len(baseline))
     reference_tolerance = 0.0
+    mapping_needs_review = False
     if reference_audio is not None:
         performance_audio = job / "performance_22050.wav"
         extract_alignment_audio(video, performance_audio)
@@ -2678,26 +3149,25 @@ def make_cover_captions(
             # Windowed audio activity and recognized word times have limited onset precision.
             reference_tolerance = 0.35
             notes.append(note)
+            if original_draft is not None:
+                report_path = job / "dtw" / "alignment_candidates.json"
+                report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+                disagreement = report.get("candidate_disagreement_95_seconds")
+                mapping_needs_review = disagreement is None or disagreement > 0.9
         except gr.Error as exc:
+            if original_draft is not None:
+                raise gr.Error(f"원곡 시간은 만들었지만 공연으로 옮기지 못해 내보내지 않았습니다. {exc}") from exc
             notes.append(f"원곡 오디오 정렬 생략: {exc}")
     if baseline[-1].end > duration:
         scale = duration / baseline[-1].end
         baseline = [replace(caption, start=caption.start * scale, end=caption.end * scale) for caption in baseline]
         notes.append("영상 길이에 맞춰 초기 탐색 범위 조정")
 
-    audio = job / "audio.wav"
-    extract_audio(video, audio)
-    vocal_audio = audio
-    if separate_first:
-        try:
-            vocal_audio, separation_device = separate_vocals_with_device(audio, job / "performance_vocals")
-            notes.append(f"보컬 분리 {separation_device}")
-        except (RuntimeError, OSError) as exc:
-            notes.append(f"보컬 분리 실패로 원본 음성 사용: {exc}")
+    vocal_audio = _cover_vocal_audio(video, job, separate_first, notes)
     alignment_blocks = [LyricBlock(caption.text, caption.sync_text) for caption in baseline]
     detected_language = infer_lyric_language(alignment_blocks, language) or "auto"
     try:
-        words, device = transcribe_vocal_words(vocal_audio, model_size, detected_language)
+        words, device = transcribe_vocal_words(vocal_audio, model_size, detected_language, asr_backend)
         notes.append(f"보컬 인식 {device}")
     except (RuntimeError, OSError, ValueError) as exc:
         words = []
@@ -2712,6 +3182,25 @@ def make_cover_captions(
         baseline, words, duration, activity, preserve_reference_within=reference_tolerance
     )
     validate_caption_sequence(captions, len(baseline))
+    if original_draft is not None:
+        adjusted = []
+        for caption, mapped in zip(captions, baseline):
+            reasons = [caption.review_reason] if caption.review_reason else []
+            if mapping_needs_review and caption.timing_source != "vocal":
+                reasons.append("원곡과 공연 사이 시간 변환이 불확실")
+            if caption.timing_source == "interpolated":
+                reasons.append("인접 보컬 기준점 사이를 보간함")
+            if caption.timing_source == "vocal" and abs(caption.start - mapped.start) > 0.9:
+                reasons.append("원곡 변환 시각과 공연 보컬 시각이 다름")
+            adjusted.append(replace(caption, timing_source="original-draft", review_reason=" · ".join(reasons)))
+        captions = adjusted
+        _write_reference_draft_lrc(job / "original-draft.lrc", original_draft, artist, song_title)
+        (job / "unplaced_reference_lyrics.json").write_text(
+            json.dumps(unplaced, ensure_ascii=False), encoding="utf-8",
+        )
+        review_count = len(unplaced) + sum(bool(caption.review_reason) for caption in captions)
+        notes.insert(0, f"검토용 공연 자막 {len(captions)}줄 · 검토 {review_count}줄 (미배치 {len(unplaced)}줄)")
+        return captions, " / ".join(notes)
     direct = sum(caption.timing_source == "vocal" for caption in captions)
     interpolated = sum(caption.timing_source == "interpolated" for caption in captions)
     notes.insert(0, f"보컬 기준점 {direct}/{len(captions)} · 구간 보간 {interpolated} · 참조 유지 {len(captions) - direct - interpolated}")
@@ -2765,6 +3254,10 @@ def create_subtitles(
     language: str,
     separate_first: bool,
     burn_video: bool,
+    asr_backend: str = "faster-whisper",
+    position_x: float = 50,
+    position_y: float = 90,
+    position_anchor: str = "2",
 ) -> tuple[str | None, str | None, str | None, str, str]:
     try:
         return _create_subtitles_impl(
@@ -2794,6 +3287,10 @@ def create_subtitles(
             language,
             separate_first,
             burn_video,
+            asr_backend,
+            position_x,
+            position_y,
+            position_anchor,
         )
     except gr.Error as exc:
         return None, None, None, f"오류: {exc}", ""
@@ -2828,6 +3325,10 @@ def _create_subtitles_impl(
     language: str,
     separate_first: bool,
     burn_video: bool,
+    asr_backend: str = "faster-whisper",
+    position_x: float = 50,
+    position_y: float = 90,
+    position_anchor: str = "2",
 ) -> tuple[str, str | None, str | None, str, str]:
     video = resolve_uploaded_path(video_file)
     if video is None:
@@ -2849,7 +3350,7 @@ def _create_subtitles_impl(
         captions, status = make_cover_captions(
             video, reference_file, reference_youtube_url, artist, song_title, lyrics,
             lyric_grouping, sync_source, use_lrclib, model_size, language, separate_first,
-            duration, job,
+            duration, job, asr_backend,
         )
         captions = apply_global_offset(captions, float(global_offset), duration)
         validate_caption_sequence(captions, len(captions))
@@ -3034,6 +3535,10 @@ def _create_subtitles_impl(
         )
 
     if alignment_mode == COVER_MODE or lrc_lines is not None:
+        unplaced_review_file = job / "unplaced_reference_lyrics.json"
+        unplaced_review = json.loads(unplaced_review_file.read_text(encoding="utf-8")) if unplaced_review_file.is_file() else []
+        if (job / "original-draft.lrc").is_file():
+            _write_reference_review_csv(job / "timing-review.csv", captions, unplaced_review)
         meta_path.write_text(
             json.dumps(
                 {
@@ -3043,6 +3548,7 @@ def _create_subtitles_impl(
                     "alignment_mode": alignment_mode,
                     "lrc_status": status,
                     "captions": [caption.__dict__ for caption in captions],
+                    "unplaced_review": unplaced_review,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -3062,6 +3568,10 @@ def _create_subtitles_impl(
         outline=float(outline),
         shadow=float(shadow),
         margin_v=int(margin_v),
+        x_percent=position_x,
+        y_percent=position_y,
+        anchor=position_anchor,
+        frame_aspect=subtitle_frame_aspect(video),
     )
     write_srt(captions, srt_path)
 
@@ -3092,18 +3602,26 @@ STUDIO_CSS = """
 #studio-preview video { aspect-ratio: 16 / 9; object-fit: contain; }
 #studio-preview svg { color: #9aadaf; }
 #studio-status textarea { font-size: 13px; }
-#studio-generate { min-height: 42px; }
+#studio-generate, #studio-stop { min-height: 42px; }
 .studio-downloads { display: grid !important; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .studio-downloads > * { min-width: 0 !important; }
 #studio-timeline table { table-layout: fixed; }
 #studio-timeline td { white-space: pre-wrap; overflow-wrap: anywhere; }
 .subtitle-style-stage {
-  aspect-ratio: 16 / 9; container-type: inline-size; display: grid; justify-items: center;
-  background: #20292b; border-radius: 8px; overflow: hidden; margin-bottom: 10px;
+  aspect-ratio: var(--aspect); width: min(100%, calc(360px * var(--aspect)));
+  container-type: inline-size; position: relative;
+  background: #20292b; border-radius: 8px; overflow: hidden; margin: 0 auto 10px;
 }
-.subtitle-style-stage span { text-align: center; align-self: center; max-width: 90%; overflow-wrap: anywhere; }
-.subtitle-style-stage[data-position="top"] span { align-self: start; margin-top: var(--margin); }
-.subtitle-style-stage[data-position="bottom"] span { align-self: end; margin-bottom: var(--margin); }
+.subtitle-style-stage span {
+  position: absolute; left: var(--x); top: var(--y); width: max-content; max-width: 90%;
+  overflow-wrap: anywhere; transform: translate(var(--shift-x), var(--shift-y)); line-height: 1.2;
+}
+.subtitle-style-stage[data-custom="true"]::before {
+  content: ""; position: absolute; inset: 0; opacity: 0.45; pointer-events: none;
+  background:
+    linear-gradient(#829997, #829997) var(--x) 0 / 1px 100% no-repeat,
+    linear-gradient(#829997, #829997) 0 var(--y) / 100% 1px no-repeat;
+}
 @media (max-width: 820px) {
   .studio-layout > div { flex-basis: 100% !important; min-width: 0 !important; }
   .studio-layout { gap: 16px !important; }
@@ -3118,48 +3636,197 @@ def studio_launch_options() -> dict:
 def subtitle_style_preview(
     font: str, size: float, position: str, margin: float, primary: str,
     border: str, outline: float, shadow: float, lyrics: str,
+    x_percent: float = 50, y_percent: float = 90, anchor: str = "2",
+    frame_aspect: float = DEFAULT_FRAME_ASPECT,
 ) -> str:
-    placement = {"Top center": "top", "Bottom center": "bottom"}.get(position, "middle")
-    safe_font = re.sub(r"[^\w .-]", "", font or "") or "Malgun Gothic"
+    alignment, x, y = subtitle_placement(position, margin, x_percent, y_percent, anchor)
+    column, row = (alignment - 1) % 3, (alignment - 1) // 3
+    align = ("left", "center", "right")[column]
+    safe_font = json.dumps(subtitle_font_name(font), ensure_ascii=False)
+    units = 100 / (ASS_HEIGHT * frame_aspect)
     primary = primary if re.fullmatch(r"#[0-9a-fA-F]{6}", primary or "") else "#FFFFFF"
     border = border if re.fullmatch(r"#[0-9a-fA-F]{6}", border or "") else "#000000"
     line = re.sub(r"^(?:\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]\s*)+", "", (lyrics or "").lstrip())
     sample = html.escape((line.splitlines() or ["공연 가사 자막"])[0][:100] or "공연 가사 자막")
     style = (
-        f"font-family:'{safe_font}',sans-serif;font-size:{float(size) / 19.2}cqw;color:{primary};"
-        f"-webkit-text-stroke:{float(outline) / 9.6}cqw {border};paint-order:stroke fill;"
-        f"text-shadow:{float(shadow) / 19.2}cqw {float(shadow) / 19.2}cqw #000;"
+        f"font-family:{safe_font},sans-serif;font-size:{float(size) * units}cqw;color:{primary};"
+        f"text-align:{align};"
+        f"-webkit-text-stroke:{float(outline) * units * 2}cqw {border};paint-order:stroke fill;"
+        f"text-shadow:{float(shadow) * units}cqw {float(shadow) * units}cqw #000;"
     )
+    geometry = f"--aspect:{frame_aspect};--x:{x}%;--y:{y}%;--shift-x:{-50 * column}%;--shift-y:{-100 + 50 * row}%"
+    custom = "true" if position == "Custom" else "false"
     return (
-        f'<div class="subtitle-style-stage" data-position="{placement}" style="--margin:{float(margin) / 19.2}cqw" '
-        f'aria-label="자막 스타일 미리보기"><span style="{style}">{sample}</span></div>'
+        f'<div class="subtitle-style-stage" data-custom="{custom}" style="{geometry}" '
+        f'aria-label="자막 스타일 미리보기"><span style="{html.escape(style, quote=True)}">{sample}</span></div>'
     )
 
 
 def timeline_rows(captions: list[dict], filter_mode: str) -> list[list[str]]:
     labels = {
         "vocal": "보컬 기준점",
+        "forced": "가사 원문 정렬",
         "interpolated": "검토 · 보간",
         "reference": "검토 · 참조",
+        "original-draft": "원곡 초안 변환",
         "": "기존 모드",
     }
     return [
-        [str(index), srt_time(caption["start"]), srt_time(caption["end"]), caption["text"],
-         labels.get(caption.get("timing_source", ""), "기존 모드")]
+        [str(caption.get("lyric_index") or index),
+         *(srt_time(caption[key]) if caption[key] is not None else "" for key in ("start", "end")),
+         caption["text"],
+         f"검토 · {caption['review_reason']}" if caption.get("review_reason")
+         else labels.get(caption.get("timing_source", ""), "기존 모드")]
         for index, caption in enumerate(captions, 1)
-        if filter_mode != "검토 필요" or caption.get("timing_source") in ("reference", "interpolated")
+        if filter_mode != "검토 필요" or caption.get("review_reason")
+        or caption.get("timing_source") in ("reference", "interpolated")
     ]
 
 
-def create_subtitles_for_studio(*args):
-    ass, srt, mp4, status, _preview = create_subtitles(*args)
+_active_subtitle_jobs: dict[str, Event] = {}
+_subtitle_jobs_lock = Lock()
+
+
+def _needs_vocal_timing_worker() -> bool:
+    return (os.name == "nt" and sys.argv[1:2] != ["--vocal-timing-worker"]
+            and Path(sys.executable).with_name("python311._pth").is_file())
+
+
+def _run_vocal_timing_worker(operation: str, arguments: dict) -> dict:
+    # Packaged PyTorch and CTranslate2 are kept apart during model initialization.
+    with tempfile.TemporaryDirectory(prefix="band-vocal-timing-") as directory:
+        request = Path(directory) / "request.json"
+        result = Path(directory) / "result.json"
+        request.write_text(json.dumps({"op": operation, "arguments": arguments}), encoding="utf-8")
+        python = Path(sys.executable).with_name("python.exe")
+        run([str(python), str(Path(__file__).resolve()), "--vocal-timing-worker", str(request), str(result)])
+        payload = json.loads(result.read_text(encoding="utf-8"))
+        if "error" in payload:
+            if operation == "estimate":
+                raise gr.Error(payload["error"])
+            raise RuntimeError(payload["error"])
+        return payload
+
+
+def _run_vocal_timing_operation(request: dict) -> dict:
+    if _vocal_worker_startup_error is not None:
+        return {"error": _vocal_worker_startup_error}
+    args = request["arguments"]
+    try:
+        args["audio"] = Path(args["audio"])
+        if request["op"] == "estimate":
+            args["job"] = Path(args["job"])
+            args["blocks"] = [LyricBlock(**row) for row in args["blocks"]]
+            captions, diagnostics, device = _estimate_untimed_alignment(**args)
+            return {"captions": [row.__dict__ for row in captions], "diagnostics": diagnostics, "device": device}
+        if request["op"] == "recognize":
+            words, device = transcribe_vocal_words(**args)
+            return {"words": [row.__dict__ for row in words], "device": device}
+        raise ValueError("Unsupported vocal timing operation.")
+    except (gr.Error, RuntimeError, OSError, ValueError) as exc:
+        return {"error": getattr(exc, "message", None) or str(exc)}
+
+
+def _terminate_subtitle_worker(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+            subprocess.run(
+                [str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW, timeout=10,
+            )
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+def _run_subtitle_worker(args: tuple, stopped: Event) -> list | None:
+    # A process boundary lets cancellation interrupt native GPU/CPU inference and FFmpeg.
+    with tempfile.TemporaryDirectory(prefix="band-lyric-sync-") as directory:
+        request_path = Path(directory) / "request.json"
+        result_path = Path(directory) / "result.json"
+        request_path.write_text(json.dumps(args), encoding="utf-8")
+        if stopped.is_set():
+            return None
+        process_options = (
+            {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
+            else {"start_new_session": True}
+        )
+        python = Path(sys.executable)
+        if python.name.lower() == "pythonw.exe":
+            python = python.with_name("python.exe")
+        with (Path(directory) / "worker.log").open("wb") as log:
+            process = subprocess.Popen(
+                [str(python), str(Path(__file__).resolve()), "--subtitle-worker",
+                 str(request_path), str(result_path)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                **process_options,
+            )
+            try:
+                while process.poll() is None:
+                    if stopped.wait(0.2):
+                        return None
+                if stopped.is_set():
+                    return None
+                if process.returncode != 0 or not result_path.is_file():
+                    raise RuntimeError(f"자막 작업이 비정상 종료되었습니다 (코드 {process.returncode}).")
+                return json.loads(result_path.read_text(encoding="utf-8"))
+            finally:
+                _terminate_subtitle_worker(process)
+
+
+def stop_subtitle_job(request: gr.Request) -> None:
+    with _subtitle_jobs_lock:
+        stopped = _active_subtitle_jobs.get(request.session_hash)
+        if stopped is not None:
+            stopped.set()
+    if stopped is None:
+        gr.Info("중단할 작업이 없습니다.")
+    else:
+        gr.Info("작업을 중단하는 중입니다.")
+
+
+def _studio_status_only(status: str) -> tuple:
+    skip = gr.skip()
+    return (skip, skip, skip, skip, status, skip, skip, skip, skip, skip)
+
+
+def create_subtitles_for_studio(request: gr.Request, *args):
+    with _subtitle_jobs_lock:
+        if request.session_hash in _active_subtitle_jobs:
+            return _studio_status_only("이미 자막 작업이 진행 중입니다.")
+        stopped = _active_subtitle_jobs[request.session_hash] = Event()
+    try:
+        result = _run_subtitle_worker(args, stopped)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _studio_status_only(f"오류: {exc}")
+    finally:
+        with _subtitle_jobs_lock:
+            del _active_subtitle_jobs[request.session_hash]
+    if result is None or stopped.is_set():
+        return _studio_status_only("자막 작업을 중단했습니다.")
+    ass, srt, mp4, status, _preview = result
     captions = []
+    draft_files = [None, None]
     if ass:
-        metadata = json.loads(Path(ass).with_name("alignment.json").read_text(encoding="utf-8"))
+        job = Path(ass).parent
+        metadata = json.loads((job / "alignment.json").read_text(encoding="utf-8"))
         captions = metadata["captions"]
+        if (job / "original-draft.lrc").is_file():
+            draft_files = [str(path) if path.is_file() else None for path in (
+                job / "original-draft.lrc", job / "timing-review.csv",
+            )]
+            captions = sorted([*captions, *metadata.get("unplaced_review", [])], key=lambda row: row["lyric_index"])
     filter_mode = "전체"
     downloads = [gr.update(value=path, interactive=bool(path)) for path in (ass, srt, mp4)]
-    return (*downloads, mp4, status, captions, filter_mode, timeline_rows(captions, filter_mode))
+    extras = [gr.update(value=path, interactive=bool(path), visible=bool(path)) for path in draft_files]
+    return (*downloads, mp4, status, captions, filter_mode, timeline_rows(captions, filter_mode), *extras)
 
 
 def selected_timestamp(captions: list[dict], filter_mode: str, event: gr.SelectData) -> float:
@@ -3167,11 +3834,21 @@ def selected_timestamp(captions: list[dict], filter_mode: str, event: gr.SelectD
     index = event.index[0] if isinstance(event.index, (list, tuple)) else event.index
     if not isinstance(index, int) or not 0 <= index < len(rows):
         return -1
-    return float(captions[int(rows[index][0]) - 1]["start"])
+    visible_number = int(rows[index][0])
+    for number, caption in enumerate(captions, 1):
+        if (caption.get("lyric_index") or number) == visible_number:
+            return float(caption["start"]) if caption["start"] is not None else -1
+    return -1
 
 
 def build_app() -> gr.Blocks:
+    font_choices = installed_subtitle_fonts()
+    default_font = next(
+        (preferred for preferred in ("Malgun Gothic", "맑은 고딕", "Segoe UI", "Arial") if preferred in font_choices),
+        font_choices[0],
+    )
     with gr.Blocks(title="Band Lyric Sync Tool") as demo:
+        frame_aspect = gr.State(DEFAULT_FRAME_ASPECT)
         gr.HTML(
             '<header class="studio-header"><h1>Band Lyric Sync</h1>'
             '<p>공연 가사 자막</p></header>'
@@ -3212,20 +3889,36 @@ def build_app() -> gr.Blocks:
                         lookup_status = gr.Textbox(label="검색 결과", interactive=False)
                     with gr.Tab("스타일"):
                         style_preview = gr.HTML(
-                            subtitle_style_preview("Malgun Gothic", 48, "Bottom center", 70,
+                            subtitle_style_preview(default_font, 48, "Bottom center", 70,
                                                    "#FFFFFF", "#000000", 2.5, 1, ""),
                             elem_id="studio-style-preview",
                         )
                         font = gr.Dropdown(
-                            label="글꼴", value="Malgun Gothic", allow_custom_value=True,
-                            choices=["Malgun Gothic", "Segoe UI", "Arial", "Yu Gothic", "Noto Sans CJK KR"],
+                            label="설치된 글꼴", value=default_font, allow_custom_value=True,
+                            choices=list(font_choices),
                             elem_id="studio-font",
                         )
                         font_size = gr.Slider(label="글자 크기", minimum=24, maximum=96, value=48, step=1)
-                        position = gr.Dropdown(label="자막 위치", choices=[("하단 중앙", "Bottom center"),
-                                               ("화면 중앙", "Middle center"), ("상단 중앙", "Top center")],
-                                               value="Bottom center")
-                        margin_v = gr.Slider(label="세로 여백", minimum=20, maximum=220, value=70, step=5)
+                        position = gr.Dropdown(
+                            label="자막 위치",
+                            choices=[("하단 중앙", "Bottom center"), ("화면 중앙", "Middle center"),
+                                     ("상단 중앙", "Top center"), ("직접 배치", "Custom")],
+                            value="Bottom center", elem_id="studio-position",
+                        )
+                        margin_v = gr.Slider(label="세로 여백", minimum=0, maximum=270, value=70, step=1)
+                        with gr.Column(visible=False) as custom_position:
+                            with gr.Row():
+                                position_x = gr.Slider(label="가로 위치 (%)", minimum=0, maximum=100,
+                                                       value=50, step=0.1, min_width=125, elem_id="studio-position-x")
+                                position_y = gr.Slider(label="세로 위치 (%)", minimum=0, maximum=100,
+                                                       value=90, step=0.1, min_width=125, elem_id="studio-position-y")
+                            position_anchor = gr.Dropdown(
+                                label="자막 기준점",
+                                choices=[("좌상단", "7"), ("상단 중앙", "8"), ("우상단", "9"),
+                                         ("좌측 중앙", "4"), ("정중앙", "5"), ("우측 중앙", "6"),
+                                         ("좌하단", "1"), ("하단 중앙", "2"), ("우하단", "3")],
+                                value="2", elem_id="studio-position-anchor",
+                            )
                         with gr.Row():
                             primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=100)
                             outline_color = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=100)
@@ -3249,6 +3942,11 @@ def build_app() -> gr.Blocks:
                             )
                             language = gr.Dropdown(label="보컬 언어", choices=[("자동", "auto"), ("한국어", "ko"),
                                                     ("영어", "en"), ("일본어", "ja")], value="auto", min_width=125)
+                        asr_backend = gr.Radio(
+                            [("기존 Whisper (CUDA / CPU)", "faster-whisper"),
+                             ("Intel Arc GPU (OpenVINO)", "openvino")],
+                            value="faster-whisper", label="공연 보컬 인식",
+                        )
                         with gr.Accordion("세부 설정", open=False):
                             global_offset = gr.Slider(label="전체 시간 이동 (초)", minimum=-10, maximum=10, value=0, step=0.1)
                             timing_anchors = gr.Textbox(label="수동 기준점", lines=2, placeholder="1=23.4")
@@ -3256,7 +3954,9 @@ def build_app() -> gr.Blocks:
                             auto_fit_mode = gr.Dropdown(label="보정 범위", choices=[("시작 시각 유지", "Keep LRC start, fit end"),
                                                        ("시작·종료 보정", "Fit start and end")], value="Keep LRC start, fit end")
                 burn_video = gr.Checkbox(label="자막을 입힌 MP4 생성", value=True)
-                create = gr.Button("자막 생성", variant="primary", elem_id="studio-generate")
+                with gr.Row():
+                    create = gr.Button("자막 생성", variant="primary", elem_id="studio-generate")
+                    stop = gr.Button("작업 중단", elem_id="studio-stop")
 
             with gr.Column(scale=1, min_width=360):
                 gr.Markdown("## 결과 및 검토", elem_classes="studio-heading")
@@ -3265,6 +3965,9 @@ def build_app() -> gr.Blocks:
                     mp4_file = gr.DownloadButton("MP4", interactive=False, min_width=90)
                     srt_file = gr.DownloadButton("SRT", interactive=False, min_width=90)
                     ass_file = gr.DownloadButton("ASS", interactive=False, min_width=90)
+                with gr.Row():
+                    original_lrc_file = gr.DownloadButton("원곡 LRC 초안", interactive=False, visible=False)
+                    review_csv_file = gr.DownloadButton("검토표 CSV", interactive=False, visible=False)
                 status = gr.Textbox(label="작업 상태", lines=2, max_lines=4, interactive=False, elem_id="studio-status")
                 filter_mode = gr.Radio(["전체", "검토 필요"], label="자막 타임라인", value="전체")
                 timeline = gr.Dataframe(
@@ -3285,12 +3988,24 @@ def build_app() -> gr.Blocks:
                 video, reference_file, reference_youtube_url, artist, song_title, lyrics, lyric_grouping,
                 sync_source, alignment_mode, global_offset, timing_anchors, use_lrclib, auto_fit_vocal_span,
                 auto_fit_mode, font, font_size, position, margin_v, primary_color, outline_color, outline,
-                shadow, model_size, language, separate_first, burn_video,
+                shadow, model_size, language, separate_first, burn_video, asr_backend,
+                position_x, position_y, position_anchor,
             ],
-            outputs=[ass_file, srt_file, mp4_file, preview, status, captions, filter_mode, timeline],
+            outputs=[ass_file, srt_file, mp4_file, preview, status, captions, filter_mode, timeline,
+                     original_lrc_file, review_csv_file],
+            show_progress="minimal",
         )
+        stop.click(stop_subtitle_job, queue=False, show_progress="hidden")
         filter_mode.input(timeline_rows, inputs=[captions, filter_mode], outputs=timeline, queue=False)
-        style_inputs = [font, font_size, position, margin_v, primary_color, outline_color, outline, shadow, lyrics]
+        video.change(subtitle_frame_aspect, inputs=video, outputs=frame_aspect, queue=False, show_progress="hidden")
+        position.change(
+            lambda value: (gr.update(visible=value in ("Top center", "Bottom center")), gr.update(visible=value == "Custom")),
+            inputs=position, outputs=[margin_v, custom_position], queue=False, show_progress="hidden",
+        )
+        style_inputs = [
+            font, font_size, position, margin_v, primary_color, outline_color, outline, shadow, lyrics,
+            position_x, position_y, position_anchor, frame_aspect,
+        ]
         gr.on(
             triggers=[component.change for component in style_inputs],
             fn=subtitle_style_preview, inputs=style_inputs, outputs=style_preview,
@@ -3311,6 +4026,14 @@ if __name__ == "__main__":
         reference_audio, performance_audio, dtw_dir = map(Path, sys.argv[2:])
         ref_axis, perf_axis, status = build_dtw_time_map(reference_audio, performance_audio, dtw_dir)
         np.savez(dtw_dir / "time_map.npz", reference=ref_axis, performance=perf_axis, status=status)
+    elif len(sys.argv) == 4 and sys.argv[1] == "--subtitle-worker":
+        request_path, result_path = map(Path, sys.argv[2:])
+        args = json.loads(request_path.read_text(encoding="utf-8"))
+        result_path.write_text(json.dumps(create_subtitles(*args)), encoding="utf-8")
+    elif len(sys.argv) == 4 and sys.argv[1] == "--vocal-timing-worker":
+        request_path, result_path = map(Path, sys.argv[2:])
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        result_path.write_text(json.dumps(_run_vocal_timing_operation(request)), encoding="utf-8")
     else:
         build_app().launch(
             server_name="127.0.0.1",

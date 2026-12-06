@@ -10,17 +10,23 @@ Python 3.11.9
   Included file: runtime/LICENSE.txt
   Source: https://www.python.org/downloads/source/
 
-FFmpeg 8.1.1 full build
+FFmpeg Windows build
   Copyright FFmpeg developers.
   License information: run "bin\ffmpeg.exe -L".
+  Build version: run "bin\ffmpeg.exe -version".
   Upstream source: https://ffmpeg.org/download.html
   Windows build source and notices: https://www.gyan.dev/ffmpeg/builds/
 
-PyTorch 2.3.1 and Torchaudio 2.3.1
+PyTorch 2.8.0 and Torchaudio 2.8.0 (CUDA 12.8 wheels)
   Copyright PyTorch contributors.
   License files:
     runtime\Lib\site-packages\torch\LICENSE
-    runtime\Lib\site-packages\torchaudio-2.3.1+cu121.dist-info\LICENSE
+    runtime\Lib\site-packages\torchaudio-2.8.0+cu128.dist-info
+  NVIDIA runtime notices shipped with PyTorch remain in the wheel metadata.
+
+OpenVINO and OpenVINO GenAI
+  License notices: runtime-openvino\Lib\site-packages\*.dist-info
+  Source: https://github.com/openvinotoolkit/openvino.genai
 
 Gradio, Demucs, Faster Whisper, Stable-ts, Sync Toolbox, yt-dlp, and other
 Python dependencies retain package metadata and license notices under:

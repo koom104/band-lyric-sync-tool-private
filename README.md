@@ -2,7 +2,15 @@
 
 밴드 공연 영상을 입력하고, 붙여넣은 가사를 줄 단위로 싱크해 `ASS`, `SRT`, 자막 입힌 `MP4`를 만드는 로컬 웹앱입니다.
 
-## 실행
+## Windows 설치
+
+Windows 10/11 x64에서 `BandLyricSync-Setup-0.4.1-win64.exe`를 실행한 뒤 시작 메뉴의 **Band Lyric Sync**를 엽니다. Python이나 FFmpeg를 따로 설치할 필요는 없습니다. 기본 브라우저에서 열리지만 서버와 영상 처리는 이 PC에서 실행됩니다.
+
+- Whisper와 Demucs 모델은 처음 사용할 때 인터넷에서 자동으로 다운로드됩니다. LRCLIB 및 YouTube 조회에도 인터넷이 필요합니다.
+- 지원되는 NVIDIA GPU의 CUDA와 Intel Arc의 OpenVINO, Quick Sync를 사용할 수 있습니다. GPU 가속에는 호환 드라이버가 필요합니다. Intel Arc용 Demucs 가속은 별도 소스 설정이며, 설치본에서는 Intel PC의 보컬 분리에 CPU를 사용합니다.
+- 작업 결과, 캐시, 로그는 `%LOCALAPPDATA%\BandLyricSync`에 저장됩니다.
+
+## 소스로 실행
 
 GitHub 릴리스의 소스 ZIP을 압축 해제하고, Windows x64용 Python 3.11과 FFmpeg를 설치합니다. Python 설치 시 Python Launcher를 포함하고, `ffmpeg`와 `ffprobe`를 PATH에서 실행할 수 있어야 합니다.
 
@@ -16,29 +24,33 @@ cd band-lyric-sync-tool
 브라우저에 표시되는 로컬 주소를 열면 됩니다.
 이미 실행 중이면 [http://127.0.0.1:7860](http://127.0.0.1:7860)으로 접속하면 됩니다.
 
-## Windows 배포본
+## Windows 설치본 빌드
 
 개발 환경에서 설치본과 portable 압축 파일을 만들려면:
 
 ```powershell
-.\build-release.ps1
+.\build-release.ps1 -Version 0.4.1 -SkipArchive -CompilerPath 'C:\Path\To\ISCC.exe'
 ```
 
-- 설치본: `release/BandLyricSync-Setup-0.1.0-win64.exe`
-- Portable: `release/BandLyricSync-0.1.0-portable-win64.zip`
-- 설치본 빌드에는 Inno Setup 6가 필요합니다.
-- Python, CUDA 런타임, FFmpeg는 배포본에 포함됩니다.
-- Whisper와 Demucs 모델은 최초 사용 시 `%LOCALAPPDATA%\BandLyricSync\cache`에 다운로드됩니다.
-- 작업 결과와 로그도 `%LOCALAPPDATA%\BandLyricSync`에 저장됩니다.
+- 설치본: `release/BandLyricSync-Setup-0.4.1-win64.exe`
+- Portable ZIP도 만들려면 `-SkipArchive`를 빼고 실행합니다.
+- 큰 설치 파일 하나로 빌드하려면 Inno Setup 7 x64 컴파일러를 사용합니다. 개발 PC에서만 필요합니다.
+- 패키징 시 Python, FFmpeg, CUDA 12.8 PyTorch와 cuDNN 9, OpenVINO를 포함합니다.
 
 ## Intel Arc 가속
 
 - FFmpeg에 Intel Quick Sync 인코더가 있으면 자막 MP4 저장에 `h264_qsv`를 사용합니다. 지원되는 NVIDIA 인코더를 먼저 확인하고, 둘 다 사용할 수 없으면 CPU로 인코딩합니다.
 - 지원되는 Windows 11 Intel Arc PC에서는 소스 폴더에서 `.\install-intel-arc.ps1`을 한 번 실행한 뒤 앱을 다시 시작하면 Demucs가 Arc를 사용합니다. 이 스크립트는 기존 Python 환경과 별도로 `.venv-arc`에 PyTorch XPU를 설치합니다. [지원되는 Intel GPU와 드라이버](https://docs.pytorch.org/docs/2.8/notes/get_start_xpu.html)
 - Intel 보컬 분리 환경을 다른 위치에 설치했다면 `BAND_LYRIC_SYNC_XPU_PYTHON`에 해당 환경의 `python.exe` 절대 경로를 지정합니다. GPU에서 분리가 실패하면 CPU로 재시도합니다.
-- Intel GPU 가속은 보컬 분리와 MP4 인코딩에만 적용됩니다. Whisper 음성 인식은 NVIDIA CUDA를 사용할 수 없으면 CPU에서 실행됩니다.
+- 공연 보컬 인식도 가속하려면 `.\install-intel-whisper.ps1`을 한 번 실행한 뒤, **정렬 → 공연 보컬 인식 → Intel Arc GPU (OpenVINO)**를 선택합니다. 처음 사용하는 모델은 다운로드 및 GPU 컴파일에 시간이 걸립니다. 기존 Whisper(CUDA/CPU)가 기본값이며 OpenVINO에서 실패해도 기존 경로로 실행됩니다. 다른 위치에 설치한 경우 `BAND_LYRIC_SYNC_OPENVINO_PYTHON`으로 Python 실행 파일을 지정할 수 있습니다.
 
 ## 사용 흐름
+
+생성 중 **작업 중단**을 누르면 현재 탭의 자막 작업을 중단합니다. 이전에 완성된 결과는 그대로 남습니다.
+
+**스타일**의 설치된 글꼴 목록에서 이 PC의 글꼴을 검색할 수 있습니다. **자막 위치 → 직접 배치**에서 가로·세로 위치를 0.1% 단위로 조절하고, 자막의 기준점을 지정할 수 있습니다. 위치와 글꼴은 ASS 및 자막을 입힌 MP4에 적용되며, SRT에는 가사와 시간만 저장됩니다.
+
+**공연 보컬 기준점** 모드는 입력 LRC와 LRCLIB에서 찾은 시간을 우선합니다. LRC가 없고 원곡 파일이나 원곡 URL이 있으면, 원곡에서 입력 가사로 LRC 초안을 만든 뒤 오디오를 비교해 공연에 옮깁니다. 타임라인의 **검토 필요**와 CSV에서 이유를 확인할 수 있습니다. 배치할 수 없는 줄은 검토 목록에만 남고, 배치된 검토 대상은 영상과 ASS에서 노란색으로 표시됩니다. 원곡이 없으면 기존의 공연 보컬 직접 정렬을 사용합니다.
 
 1. 공연 영상 파일을 업로드합니다.
 2. 아티스트/곡 제목을 입력합니다.

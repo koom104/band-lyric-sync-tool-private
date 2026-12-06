@@ -1,5 +1,7 @@
 .venv/
 .venv-arc/
+.venv-openvino/
+cache/
 jobs/
 __pycache__/
 *.py[cod]

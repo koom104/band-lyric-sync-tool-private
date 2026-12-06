@@ -10,7 +10,7 @@ internal static class Launcher
     {
         try
         {
-            string root = AppContext.BaseDirectory;
+            string root = AppDomain.CurrentDomain.BaseDirectory;
             string python = Path.Combine(root, "runtime", "pythonw.exe");
             string launcher = Path.Combine(root, "app", "launcher.py");
 

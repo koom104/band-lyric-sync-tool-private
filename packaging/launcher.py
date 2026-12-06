@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 APP_NAME = "Band Lyric Sync"
-DEFAULT_PORT = 7860
+DEFAULT_PORT = 7870
 
 
 def _is_band_lyric_sync_running(port: int) -> bool:
@@ -50,7 +50,9 @@ def _show_error(message: str) -> None:
 def main() -> None:
     distribution_root = Path(__file__).resolve().parents[1]
     app_root = distribution_root / "app"
-    data_root = Path(os.environ["LOCALAPPDATA"]) / "BandLyricSync"
+    data_root = Path(
+        os.environ.get("BAND_LYRIC_SYNC_DATA_DIR") or Path(os.environ["LOCALAPPDATA"]) / "BandLyricSync"
+    ).resolve()
     log_root = data_root / "logs"
     cache_root = data_root / "cache"
     log_root.mkdir(parents=True, exist_ok=True)
@@ -61,14 +63,16 @@ def main() -> None:
     os.environ["HF_HOME"] = str(cache_root / "huggingface")
     os.environ["XDG_CACHE_HOME"] = str(cache_root)
     os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
-    os.environ["PATH"] = (
-        str(distribution_root / "bin")
-        + os.pathsep
-        + os.environ.get("PATH", "")
-    )
+    cuda_libraries = distribution_root / "runtime" / "Lib" / "site-packages" / "torch" / "lib"
+    os.environ["PATH"] = str(distribution_root / "bin") + os.pathsep + os.environ.get("PATH", "")
+    if cuda_libraries.is_dir():
+        os.environ["BAND_LYRIC_SYNC_CUDA_DLL_DIR"] = str(cuda_libraries)
+    openvino = distribution_root / "runtime-openvino" / "python.exe"
+    if openvino.is_file():
+        os.environ.setdefault("BAND_LYRIC_SYNC_OPENVINO_PYTHON", str(openvino))
 
     open_browser = os.environ.get("BAND_LYRIC_SYNC_OPEN_BROWSER", "1") != "0"
-    port = _available_port(DEFAULT_PORT)
+    port = _available_port(int(os.environ.get("BAND_LYRIC_SYNC_PORT", DEFAULT_PORT)))
     url = f"http://127.0.0.1:{port}"
     if _is_band_lyric_sync_running(port):
         if open_browser:
