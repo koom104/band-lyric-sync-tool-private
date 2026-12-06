@@ -9,7 +9,7 @@ import app
 
 
 class AlignmentTests(unittest.TestCase):
-    def test_no_lrc_uses_original_draft_with_playable_and_unplaced_review_rows(self):
+    def test_cover_uses_auto_reference_draft_after_rejecting_unrelated_lrc(self):
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp)
             original = [
@@ -23,9 +23,11 @@ class AlignmentTests(unittest.TestCase):
                 return [app.replace(c, start=c.start + 2, end=c.end + 2) for c in captions], "matched"
 
             with (
-                patch.object(app, "prepare_reference_audio", return_value=(Path("original.wav"), "original", "band", "song")),
+                patch.object(app, "prepare_reference_audio",
+                             return_value=(Path("original.wav"), "original", "band", "song")) as prepare,
                 patch.object(app, "ffprobe_duration", return_value=9),
-                patch.object(app, "fetch_lrclib_synced_lyrics", return_value=("", "no LRC")),
+                patch.object(app, "fetch_lrclib_synced_lyrics",
+                             return_value=("[00:01.00]xxxxx\n[00:02.00]yyyyy\n[00:03.00]zzzzz", "same-title LRC")),
                 patch.object(app, "_estimate_untimed_alignment", return_value=(original, report, "cpu")) as force,
                 patch.object(app, "align_cover_from_untimed_lyrics") as direct,
                 patch.object(app, "extract_alignment_audio"),
@@ -34,14 +36,16 @@ class AlignmentTests(unittest.TestCase):
                 patch.object(app, "transcribe_vocal_words", return_value=([], "cpu")),
             ):
                 captions, status = app.make_cover_captions(
-                    Path("video.mp4"), "original.wav", "", "band", "song",
+                    Path("video.mp4"), None, "", "band", "song",
                     "one\n\ntwo\ntranslation\n\nthree", "Blank-line blocks", "Line 1",
                     True, "small", "en", False, 10, job,
                 )
             direct.assert_not_called()
+            prepare.assert_called_once_with(None, "", "band", "song", job)
             self.assertEqual(force.call_args.args[1], Path("original.wav"))
             self.assertTrue(force.call_args.kwargs["draft"])
             self.assertIn("미배치 1줄", status)
+            self.assertIn("LRCLIB 가사 불일치", status)
             self.assertEqual([(c.lyric_index, c.start, c.text) for c in captions],
                              [(1, 3, "one"), (2, 5, "two\ntranslation")])
             self.assertIn("두 번 정렬한 시간이 다름", captions[1].review_reason)
@@ -67,6 +71,16 @@ class AlignmentTests(unittest.TestCase):
         with self.assertRaisesRegex(app.gr.Error, "원곡"):
             app._reference_draft_candidates(captions, [{"issues": ["low word evidence"]}] * 2)
 
+    def test_remote_lrc_cannot_supply_times_for_unrelated_lyrics(self):
+        blocks = [app.LyricBlock(text, text) for text in ("quiet skies", "under water")]
+        wrong, score, _ = app.verified_lrclib_timing(blocks, "[00:51.00]xxx\n[00:54.00]zzz", 100)
+        self.assertEqual(wrong, [])
+        self.assertLess(score, 0.60)
+        matched, _, _ = app.verified_lrclib_timing(
+            blocks, "[00:10.00]quiet skies\n[00:12.00]under water", 100,
+        )
+        self.assertEqual([caption.start for caption in matched], [10, 12])
+
     def test_reference_draft_moves_an_inflated_opening_to_first_supported_word(self):
         captions, diagnostics = app._review_reference_trial(
             [app.LyricBlock("long word", "long word")], [
@@ -78,6 +92,73 @@ class AlignmentTests(unittest.TestCase):
         )
         self.assertEqual(captions[0].start, 6)
         self.assertIn("stretched onset", diagnostics[0]["issues"])
+
+    def test_opening_plan_requires_local_drift_and_stable_later_offsets(self):
+        starts = (2, 8, 13, 18, 21, 24, 42, 44, 50, 53)
+        reference = [app.CaptionLine(time, time + 1, "phrase") for time in starts]
+        consistent = [app.replace(cue, start=cue.start + 14, end=cue.end + 14) for cue in reference]
+        self.assertIsNone(app._plan_cover_opening(reference, consistent, 100))
+
+        mapped_starts = (1.74, 14.58, 22.93, 28, 32.96, 37.28, 56, 58, 64, 67)
+        mapped = [app.replace(cue, start=time, end=time + 1) for cue, time in zip(reference, mapped_starts)]
+        plan = app._plan_cover_opening(reference, mapped, 100)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.count, 5)
+        self.assertEqual(plan.offset, 14)
+        self.assertLess(plan.windows[0][0], plan.windows[1][0])
+        self.assertGreater(plan.windows[0][1], plan.windows[1][1])
+        self.assertIsNone(app._plan_cover_opening(reference[:7], mapped[:7], 100))
+
+        drifting = mapped[:5] + [app.replace(cue, start=cue.start + i * 3, end=cue.end + i * 3)
+                                  for i, cue in enumerate(mapped[5:])]
+        self.assertIsNone(app._plan_cover_opening(reference, drifting, 100))
+
+    def test_opening_trials_reject_timing_disagreement_and_weak_words(self):
+        wide = [app.CaptionLine(14.5, 20, "first line", 0.6),
+                app.CaptionLine(22, 25, "second line", 0.34),
+                app.CaptionLine(30, 34, "third line", 0.7)]
+        narrow = [app.replace(wide[0], start=14), wide[1], app.replace(wide[2], start=31)]
+        checks = [{"issues": []} for _ in wide]
+        selected, report = app._compare_cover_opening_trials([(wide, checks), (narrow, checks)])
+        self.assertEqual(selected, narrow)
+        self.assertEqual(report[0]["issues"], [])
+        self.assertIn("low opening word evidence", report[1]["issues"])
+        self.assertIn("opening trials disagree", report[2]["issues"])
+        self.assertEqual(app._compare_cover_opening_trials([(wide, checks)])[1][0]["issues"],
+                         ["incomplete opening trial"])
+
+    def test_opening_correction_keeps_suffix_and_wont_force_overlaps(self):
+        reference = [app.CaptionLine(t, t + 1, str(t)) for t in (2, 8, 16, 25)]
+        mapped = [app.replace(cue, start=t, end=t + 1) for cue, t in zip(reference, (1, 14, 24, 39))]
+        plan = app.CoverOpeningPlan(3, 14, ((6, 42), (9, 38)))
+        findings = [app.CaptionLine(14, 20, "first"), app.CaptionLine(21, 23, "second"),
+                    app.CaptionLine(30, 35, "third")]
+        checks = [{"issues": []} for _ in findings]
+        fixed, count = app._apply_cover_opening(reference, mapped, plan, findings, checks)
+        self.assertEqual(count, 3)
+        self.assertEqual([cue.start for cue in fixed], [14, 21, 30, 39])
+        self.assertEqual(fixed[0].text, mapped[0].text)
+        self.assertEqual(fixed[-1], mapped[-1])
+        self.assertEqual(fixed[0].timing_source, "opening-vocal")
+
+        conflicts = [findings[0], app.replace(findings[1], end=26), findings[2]]
+        fixed, count = app._apply_cover_opening(
+            reference, mapped, plan, conflicts, [{"issues": []}, {"issues": []}, {"issues": ["disagreement"]}],
+        )
+        self.assertEqual(count, 0)
+        self.assertEqual([cue.start for cue in fixed], [1, 14, 24, 39])
+        self.assertIn("확인하지 못함", fixed[0].review_reason)
+
+    def test_frozen_opening_requires_cross_check_but_normal_anchors_still_apply_later(self):
+        captions = [
+            app.CaptionLine(4, 6, "follow the road", sync_text="follow the road"),
+            app.CaptionLine(11, 14, "find the light", sync_text="find the light"),
+        ]
+        words = [app.VocalWord(5, 7, "follow the road", 0.99),
+                 app.VocalWord(12, 14, "find the light", 0.99)]
+        result = app.align_cover_vocal_anchors(captions, words, 20, frozen_prefix=1)
+        self.assertEqual([cue.start for cue in result], [4, 12])
+        self.assertEqual([cue.timing_source for cue in result], ["reference", "vocal"])
 
     def test_blank_line_blocks_ignore_invisible_placeholders(self):
         blocks = app.split_lyric_blocks(
@@ -635,6 +716,63 @@ class AlignmentTests(unittest.TestCase):
             ),
             ("Yorushika", "Cattleya"),
         )
+
+    def test_youtube_search_confirms_cross_language_track_and_excludes_reuploads(self):
+        official = {
+            "id": "abcdefghijk", "title": "Flower", "channel": "\uacf5\uc6d0 gongwon",
+            "channel_is_verified": True, "track": "Flower", "artist": "gongwon", "duration": 208,
+            "description": "Provided to YouTube by Label\n\nAuto-generated by YouTube.",
+        }
+        live = {"id": "liveabcdefg", "title": "\uacf5\uc6d0 - \uacf0\ud321\uc774(Flower) Live", "channel": "Broadcaster"}
+        lyrics = {**official, "id": "lyricsabcde", "title": "Flower (Lyrics)", "channel": "Reupload"}
+        other = {**official, "id": "differentid", "title": "Another Flower", "track": "Another Flower"}
+        forged = {**official, "id": "unverified1", "channel": "Reupload", "channel_is_verified": False}
+        with patch.object(app, "_youtube_json_rows", side_effect=[
+            [lyrics, live, official, other], [official], [official, lyrics, other, forged],
+        ]) as lookup:
+            found = app._youtube_search_reference("\uacf5\uc6d0", "\uacf0\ud321\uc774")
+        self.assertEqual(found, [official])
+        self.assertIn('"Flower" official audio', lookup.call_args_list[1].args[0][0])
+        self.assertEqual(lookup.call_args_list[2].args[0], [app._reference_url(official["id"])])
+
+    def test_reference_selection_never_changes_user_url_and_prompts_on_multiple_official_versions(self):
+        version_one = {"id": "abcdefghijk", "title": "Song", "channel": "Band", "duration": 145}
+        version_two = {**version_one, "id": "ABCDEFGHIJK", "album": "Album", "duration": 150}
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(app, "_youtube_search_reference", return_value=[version_one, version_two]) as search,
+            patch.object(app, "download_youtube_reference", return_value=Path("youtube.webm")) as download,
+            patch.object(app, "extract_alignment_audio"),
+        ):
+            job = Path(folder)
+            manual = app._reference_url("manualvideo")
+            _, note, _, _ = app.prepare_reference_audio(None, manual, "Band", "Song", job)
+            self.assertIn(manual, note)
+            search.assert_not_called()
+            download.assert_called_once_with(manual, job / "youtube_reference")
+            download.reset_mock()
+            with self.assertRaises(app.ReferenceChoiceRequired) as ambiguous:
+                app.prepare_reference_audio(None, "", "Band", "Song", job)
+            self.assertEqual([url for _, url in ambiguous.exception.choices], [
+                app._reference_url(version_one["id"]), app._reference_url(version_two["id"]),
+            ])
+            download.assert_not_called()
+            search.return_value = [version_one]
+            _, note, _, _ = app.prepare_reference_audio(None, "", "Band", "Song", job)
+            self.assertIn("자동 선택", note)
+            download.assert_called_once_with(app._reference_url(version_one["id"]), job / "youtube_reference")
+
+    def test_studio_shows_ambiguous_reference_choices_without_removing_previous_results(self):
+        choices = [["Band - Song", "https://www.youtube.com/watch?v=abcdefghijk"]]
+        request = SimpleNamespace(session_hash="reference-test")
+        with patch.object(app, "_run_subtitle_worker", return_value={
+            "status": "choose a version", "reference_choices": choices,
+        }):
+            result = app.create_subtitles_for_studio(request)
+        self.assertEqual(result[0], app.gr.skip())
+        self.assertEqual(result[4], "choose a version")
+        self.assertTrue(result[-1]["visible"])
+        self.assertEqual(result[-1]["choices"], [tuple(choices[0])])
 
     def test_lrclib_search_extracts_english_title_alias(self):
         variants = app._title_search_variants("カトレア【Cattleya】 | Lyrics")

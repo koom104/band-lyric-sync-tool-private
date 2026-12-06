@@ -126,6 +126,13 @@ class LyricBlock:
     sync_text: str
 
 
+@dataclass(frozen=True)
+class CoverOpeningPlan:
+    count: int
+    offset: float
+    windows: tuple[tuple[float, float], tuple[float, float]]
+
+
 @dataclass
 class TimedLyric:
     start: float
@@ -258,6 +265,7 @@ def download_youtube_reference(url: str, work_dir: Path) -> Path:
         "--write-info-json",
         "-o",
         output_template,
+        "--",
         url.strip(),
     ])
     candidates = [
@@ -344,66 +352,168 @@ def probe_youtube_reference_details(
     return artist, title, duration
 
 
-def _youtube_search_reference(
-    artist: str,
-    song_title: str,
-    target_duration: float,
-    work_dir: Path,
-) -> tuple[Path | None, str]:
-    query = f"{artist.strip()} {song_title.strip()} official audio".strip()
-    if not query:
-        return None, "YouTube automatic search skipped: artist/title missing"
-    try:
-        raw = run_output([
-            os.sys.executable,
-            "-m",
-            "yt_dlp",
-            "--dump-single-json",
-            "--flat-playlist",
-            "--no-warnings",
-            f"ytsearch8:{query}",
-        ])
-        payload = json.loads(raw)
-    except Exception as exc:
-        return None, f"YouTube automatic search failed: {exc}"
+class ReferenceChoiceRequired(Exception):
+    def __init__(self, choices: list[tuple[str, str]]):
+        super().__init__("공식 원곡 후보가 여러 개입니다. 사용할 버전을 선택한 뒤 다시 생성하세요.")
+        self.choices = choices
 
-    title_key = normalize_for_lyric_match(song_title)
-    artist_key = normalize_for_lyric_match(artist)
-    ranked: list[tuple[float, dict]] = []
-    for entry in payload.get("entries", []):
-        duration = float(entry.get("duration") or 0)
-        video_id = entry.get("id")
-        if not video_id or duration <= 0:
+
+class OfficialReferenceNotFound(Exception):
+    pass
+
+
+_REFERENCE_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]")
+_REFERENCE_PARTS = re.compile(r"\s+(?:[-–—_|/·])\s+|\s*[|｜]\s*")
+_REFERENCE_PAIR = re.compile(r"([^()[\]|]{1,80})\(([^()]{1,80})\)")
+_REFERENCE_NOT_STUDIO = re.compile(
+    r"\b(?:live|cover|karaoke|lyrics?|instrumental|inst|remix|acoustic|reaction|"
+    r"sped\s*up|slowed|nightcore|remaster(?:ed)?|rerecorded)\b|"
+    r"라이브|커버|노래방|가사|반주|페스티벌|리믹스|뮤직비디오",
+    re.IGNORECASE,
+)
+_REFERENCE_AUDIO_LABEL = re.compile(r"\bofficial\s+audio\b|공식\s*음원", re.IGNORECASE)
+
+
+def _reference_names(value: str, *, channel: bool = False) -> set[str]:
+    value = re.sub(r"^\s*(?:\[[^\]]+\]\s*)+", "", value.strip())
+    value = re.sub(r"\s*-\s*Topic\s*$|\s+official(?: artist)?$", "", value, flags=re.IGNORECASE)
+    parts = _REFERENCE_PARTS.split(value)
+    names = set()
+    for part in parts:
+        for piece in re.split(r"[()\[\]]", part):
+            names.add(normalize_for_lyric_match(piece))
+            if channel:
+                # Artist channels often place the transliteration next to the local name.
+                pieces = re.split(r"(?<=[^\x00-\x7f])\s+(?=[a-zA-Z])|(?<=[a-zA-Z])\s+(?=[^\x00-\x7f])", piece)
+                names.update(map(normalize_for_lyric_match, pieces))
+    return names - {""}
+
+
+def _youtube_json_rows(targets: list[str], *, flat: bool = False) -> list[dict]:
+    flags = ["--flat-playlist"] if flat else ["--skip-download", "--no-playlist"]
+    result = run_output([
+        sys.executable, "-m", "yt_dlp", "--dump-json", "--ignore-errors", "--no-warnings",
+        "--socket-timeout", "10", "--retries", "0", *flags, "--", *targets,
+    ])
+    return [json.loads(row) for row in result.splitlines() if row.strip()]
+
+
+def _reference_artist_keys(entry: dict) -> set[str]:
+    metadata = [entry.get("channel") or entry.get("uploader"), entry.get("artist"), entry.get("creator")]
+    metadata.extend(entry.get("artists") or [])
+    return set().union(*(_reference_names(str(value), channel=True) for value in metadata if value))
+
+
+def _title_aliases(entries: list[dict], artist_keys: set[str], title_keys: set[str]) -> dict[str, str]:
+    aliases = {}
+    for entry in entries:
+        title = str(entry.get("title") or "")
+        if not artist_keys & (_reference_artist_keys(entry) | _reference_names(title)):
             continue
-        candidate_title = str(entry.get("title") or "")
-        channel = str(entry.get("channel") or entry.get("uploader") or "")
-        candidate_key = normalize_for_lyric_match(f"{candidate_title} {channel}")
-        duration_error = abs(duration - target_duration) / max(1.0, target_duration)
-        score = duration_error
-        if title_key and title_key not in candidate_key:
-            score += 0.35
-        if artist_key and artist_key not in candidate_key:
-            score += 0.20
-        lowered = f"{candidate_title} {channel}".lower()
-        if "official audio" in lowered or "topic" in lowered:
-            score -= 0.05
-        ranked.append((score, entry))
-    if not ranked:
-        return None, "YouTube automatic search returned no usable audio"
+        for part in _REFERENCE_PARTS.split(title):
+            for left, right in _REFERENCE_PAIR.findall(part):
+                left, right = left.strip(), right.strip()
+                if bool(_REFERENCE_CJK.search(left)) == bool(_REFERENCE_CJK.search(right)):
+                    continue
+                for local, alternative in ((left, right), (right, left)):
+                    key = normalize_for_lyric_match(alternative)
+                    if key and normalize_for_lyric_match(local) in title_keys:
+                        aliases[key] = alternative
+    return aliases
 
-    _score, selected = min(ranked, key=lambda pair: pair[0])
-    selected_duration = float(selected.get("duration") or 0)
-    duration_error = abs(selected_duration - target_duration) / max(1.0, target_duration)
-    if duration_error > 0.18:
-        return None, (
-            f"YouTube automatic search found no duration-compatible audio "
-            f"(closest {selected_duration:.1f}s, performance {target_duration:.1f}s)"
-        )
-    selected_url = f"https://www.youtube.com/watch?v={selected['id']}"
-    source = download_youtube_reference(selected_url, work_dir)
-    title = selected.get("title") or song_title
-    channel = selected.get("channel") or selected.get("uploader") or "unknown channel"
-    return source, f"auto-selected YouTube: {channel} - {title} ({selected_duration:.1f}s)"
+
+def _reference_version_marker(entry: dict, title_keys: set[str]) -> bool:
+    for field in ("title", "track", "album"):
+        value = str(entry.get(field) or "")
+        if normalize_for_lyric_match(value) in title_keys:
+            continue
+        if _REFERENCE_NOT_STUDIO.search(value):
+            # Ignore markers appearing in the actual song name, not a version qualifier.
+            matched_names = [
+                part for part in re.split(r"\s*[()\[\]|]\s*|\s+-\s+", value)
+                if normalize_for_lyric_match(part) in title_keys
+            ]
+            for name in matched_names:
+                value = value.replace(name, "", 1)
+            if _REFERENCE_NOT_STUDIO.search(value):
+                return True
+    return False
+
+
+def _is_official_reference(entry: dict, artist_keys: set[str], title_keys: set[str]) -> bool:
+    title = str(entry.get("title") or "")
+    if not title_keys & (_reference_names(title) | _reference_names(str(entry.get("track") or ""))):
+        return False
+    if not artist_keys & (_reference_artist_keys(entry) | _reference_names(title)):
+        return False
+    if (
+        not entry.get("duration")
+        or entry.get("live_status") not in (None, "not_live")
+        or _reference_version_marker(entry, title_keys)
+    ):
+        return False
+    channel = str(entry.get("channel") or entry.get("uploader") or "")
+    artist_channel = bool(artist_keys & _reference_names(channel, channel=True))
+    verified = bool(entry.get("channel_is_verified"))
+    description = str(entry.get("description") or "")
+    topic_channel = artist_channel and bool(re.search(r"\s+-\s+Topic$", channel, re.IGNORECASE))
+    if (
+        re.search(r"^Provided to YouTube by ", description, re.IGNORECASE | re.MULTILINE)
+        and (verified or topic_channel)
+        and re.search(r"^Auto-generated by YouTube\.", description, re.IGNORECASE | re.MULTILINE)
+        and bool(title_keys & _reference_names(str(entry.get("track") or "")))
+    ):
+        return True
+    return bool(verified and artist_channel and _REFERENCE_AUDIO_LABEL.search(title))
+
+
+def _youtube_search_reference(artist: str, song_title: str) -> list[dict]:
+    def search(*queries: str) -> list[dict]:
+        return _youtube_json_rows([f"ytsearch16:{query}" for query in dict.fromkeys(queries)], flat=True)
+
+    artist_keys = _reference_names(artist, channel=True)
+    title_keys = _reference_names(song_title)
+    query = f"{artist} {song_title}"
+    try:
+        rows = search(query, f"{query} official audio")
+        aliases = _title_aliases(rows, artist_keys, title_keys)
+        expanded = [value for key, value in aliases.items() if key not in title_keys][:2]
+        title_keys.update(normalize_for_lyric_match(value) for value in expanded)
+        if expanded:
+            rows.extend(search(*(f'{artist} "{title}" official audio' for title in expanded)))
+
+        shortlist: dict[str, int] = {}
+        for entry in rows:
+            video_id = str(entry.get("id") or "")
+            flat_title = str(entry.get("title") or "")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                continue
+            if not title_keys & _reference_names(flat_title) or _reference_version_marker(entry, title_keys):
+                continue
+            artist_channel = bool(artist_keys & _reference_artist_keys(entry))
+            bare_track = normalize_for_lyric_match(flat_title) in title_keys
+            if not (artist_channel or bare_track or artist_keys & _reference_names(flat_title)):
+                continue
+            priority = 4 * artist_channel + 2 * bool(entry.get("channel_is_verified")) + bare_track
+            shortlist[video_id] = max(shortlist.get(video_id, 0), priority)
+        ids = sorted(shortlist, key=shortlist.get, reverse=True)[:6]
+        details = _youtube_json_rows([_reference_url(video_id) for video_id in ids]) if ids else []
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise OfficialReferenceNotFound("YouTube 원곡 검색에 실패했습니다. 연결을 확인하거나 URL을 직접 입력하세요.") from exc
+    return [entry for entry in details if _is_official_reference(entry, artist_keys, title_keys)]
+
+
+def _reference_url(video_id: str) -> str:
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def _reference_choice(entry: dict) -> tuple[str, str]:
+    duration = int(entry["duration"])
+    date = str(entry.get("release_date") or entry.get("upload_date") or "")
+    date = f"{date[:4]}-{date[4:6]}-{date[6:]}" if re.fullmatch(r"\d{8}", date) else ""
+    channel = entry.get("channel") or entry.get("uploader")
+    label = " · ".join(filter(None, (entry.get("title"), channel, entry.get("album"), date)))
+    return f"{label} · {duration // 60}:{duration % 60:02} ({entry['id']})", _reference_url(entry["id"])
 
 
 def prepare_reference_audio(
@@ -411,17 +521,29 @@ def prepare_reference_audio(
     reference_youtube_url: str,
     artist: str,
     song_title: str,
-    target_duration: float,
     work_dir: Path,
 ) -> tuple[Path, str, str, str]:
     reference_path = resolve_uploaded_path(reference_file)
     source_note = ""
     lookup_artist = artist
     lookup_title = song_title
-    if reference_path and reference_path.exists():
+    if reference_file and (reference_path is None or not reference_path.is_file()):
+        raise gr.Error("입력한 원곡 파일을 읽을 수 없습니다.")
+    if reference_file and reference_path is not None:
         source = reference_path
         source_note = f"reference file: {source.name}"
-    elif reference_youtube_url and reference_youtube_url.strip():
+    else:
+        selected = None
+        if not reference_youtube_url:
+            if not artist or not song_title:
+                raise OfficialReferenceNotFound("원곡을 자동으로 찾으려면 아티스트와 곡 제목을 입력하세요.")
+            matches = _youtube_search_reference(artist, song_title)
+            if not matches:
+                raise OfficialReferenceNotFound("확인 가능한 YouTube 공식 원곡을 찾지 못했습니다.")
+            if len(matches) > 1:
+                raise ReferenceChoiceRequired([_reference_choice(entry) for entry in matches])
+            selected = matches[0]
+            reference_youtube_url = _reference_url(selected["id"])
         youtube_dir = work_dir / "youtube_reference"
         source = download_youtube_reference(reference_youtube_url, youtube_dir)
         lookup_artist, lookup_title = read_reference_download_metadata(
@@ -429,34 +551,9 @@ def prepare_reference_audio(
             artist,
             song_title,
         )
-        source_note = "reference YouTube URL"
-        source_duration = ffprobe_duration(source)
-        duration_error = abs(source_duration - target_duration) / max(1.0, target_duration)
-        if duration_error > 0.15:
-            replacement, search_note = _youtube_search_reference(
-                artist,
-                song_title,
-                target_duration,
-                work_dir / "youtube_reference_auto",
-            )
-            if replacement is not None:
-                source = replacement
-                lookup_artist, lookup_title = read_reference_download_metadata(
-                    work_dir / "youtube_reference_auto",
-                    artist,
-                    song_title,
-                )
-                source_note = (
-                    f"provided YouTube duration mismatch {source_duration:.1f}s vs {target_duration:.1f}s; "
-                    f"{search_note}"
-                )
-            else:
-                raise gr.Error(
-                    f"레퍼런스가 {source_duration:.1f}초, 공연이 {target_duration:.1f}초로 길이가 너무 다릅니다. "
-                    f"{search_note}"
-                )
-    else:
-        raise gr.Error("Reference audio DTW 모드에서는 reference audio file 또는 reference YouTube URL이 필요합니다.")
+        source_note = f"직접 입력한 YouTube 원곡: {reference_youtube_url}"
+        if selected is not None:
+            source_note = f"YouTube 공식 원곡 자동 선택: {_reference_choice(selected)[0]} / {reference_youtube_url}"
     reference_wav = work_dir / "reference_22050.wav"
     extract_alignment_audio(source, reference_wav)
     return reference_wav, source_note, lookup_artist, lookup_title
@@ -1073,6 +1170,7 @@ def align_cover_vocal_anchors(
     activity: list[tuple[float, float]] | None = None,
     *,
     preserve_reference_within: float = 0.0,
+    frozen_prefix: int = 0,
 ) -> list[CaptionLine]:
     """Match independently recognized phrases, then interpolate only within a section."""
     transcript = sorted(
@@ -1088,6 +1186,8 @@ def align_cover_vocal_anchors(
     word_starts = [word.start for word, _ in transcript]
     matches: list[tuple[int, VocalAnchor]] = []
     for index, caption in enumerate(captions):
+        if index < frozen_prefix:
+            continue
         phrase = normalize_for_lyric_match(caption.sync_text or caption.text)
         if len(phrase) < 4:
             continue
@@ -2585,6 +2685,21 @@ def align_blocks_to_lrc(blocks: list[LyricBlock], lrc_text: str, duration: float
     return captions, avg_score, len(lrc_items)
 
 
+def verified_lrclib_timing(
+    blocks: list[LyricBlock], lrc: str | None, duration: float,
+) -> tuple[list[CaptionLine], float, int]:
+    if not lrc:
+        return [], 0.0, 0
+    captions, score, count = align_blocks_to_lrc(blocks, lrc, duration)
+    # A metadata match is not evidence that the LRC belongs to these lyrics.
+    line_matches = sum(caption.score >= 0.42 for caption in captions)
+    if not captions or len(captions) != len(blocks) or score < 0.60 or (
+        score < 0.82 and line_matches * 2 < len(blocks)
+    ):
+        return [], score, count
+    return captions, score, count
+
+
 def ass_time(seconds: float) -> str:
     seconds = max(0.0, seconds)
     cs = int(round(seconds * 100))
@@ -2858,14 +2973,98 @@ def _review_reference_trial(
     return captions, diagnostics
 
 
+def _plan_cover_opening(
+    reference: list[CaptionLine], mapped: list[CaptionLine], duration: float,
+) -> CoverOpeningPlan | None:
+    if len(reference) != len(mapped) or len(reference) < 3:
+        return None
+    first = reference[0].start
+    offsets = [
+        cue.start - source.start for source, cue in zip(reference, mapped)
+        if 20 <= source.start - first <= 60
+    ]
+    if len(offsets) < 3:
+        return None
+    low, offset, high = map(float, np.percentile(offsets, [20, 50, 80]))
+    if high - low > 2 or abs(first + offset - mapped[0].start) < 4:
+        return None
+
+    count = 0
+    for cue in reference[:5]:
+        if cue.start - first > 20 or cue.end - first > 28:
+            break
+        count += 1
+    if count < 2:
+        return None
+    expected_start = first + offset
+    expected_end = reference[count - 1].end + offset
+    if not 0 <= expected_start < expected_end <= duration:
+        return None
+    wide = (max(0.0, expected_start - 10), min(duration, expected_end + 9))
+    narrow = (max(0.0, expected_start - 7), min(duration, expected_end + 4))
+    if wide == narrow:
+        return None
+    return CoverOpeningPlan(count, offset, (wide, narrow))
+
+
+def _compare_cover_opening_trials(
+    trials: list[tuple[list[CaptionLine], list[dict]]],
+) -> tuple[list[CaptionLine], list[dict]]:
+    if len(trials) != 2 or len(trials[0][0]) != len(trials[1][0]):
+        return [], [{"issues": ["incomplete opening trial"]}]
+    (wide, wide_checks), (narrow, narrow_checks) = trials
+    diagnostics = []
+    for a, b, a_check, b_check in zip(wide, narrow, wide_checks, narrow_checks, strict=True):
+        issues = list(dict.fromkeys([*a_check["issues"], *b_check["issues"]]))
+        if min(a.score, b.score) < 0.35:
+            issues.append("low opening word evidence")
+        if abs(a.start - b.start) > 0.75 or abs(a.end - b.end) > 1.0:
+            issues.append("opening trials disagree")
+        diagnostics.append({
+            "wide": [a.start, a.end], "narrow": [b.start, b.end],
+            "word_probability": min(a.score, b.score), "issues": issues,
+        })
+    # Prefer the narrower window once both trials identify the same phrase.
+    return narrow, diagnostics
+
+
+def _apply_cover_opening(
+    reference: list[CaptionLine], captions: list[CaptionLine], plan: CoverOpeningPlan,
+    candidates: list[CaptionLine], diagnostics: list[dict],
+) -> tuple[list[CaptionLine], int]:
+    verified = []
+    for index, (cue, report) in enumerate(zip(candidates[:plan.count], diagnostics)):
+        expected = reference[index].start + plan.offset
+        if report["issues"] or abs(cue.start - expected) > 4 or cue.end - cue.start < 0.16:
+            break
+        if verified and cue.start < verified[-1].end:
+            break
+        verified.append(replace(captions[index], start=cue.start, end=cue.end, timing_source="opening-vocal"))
+
+    # Never shorten a verified line or displace the next line to make the patch fit.
+    while verified and len(verified) < len(captions) and verified[-1].end > captions[len(verified)].start:
+        verified.pop()
+    if len(verified) < 2 or abs(verified[0].start - captions[0].start) < 1:
+        verified = []
+    count = len(verified)
+    updated = verified + captions[count:]
+    for index in range(count, plan.count):
+        cue = updated[index]
+        if abs(cue.start - (reference[index].start + plan.offset)) >= 2:
+            reason = "공연 보컬 두 구간에서 초반 시각을 확인하지 못함"
+            updated[index] = replace(cue, review_reason=" · ".join(filter(None, (cue.review_reason, reason))))
+    return updated, count
+
+
 def _estimate_untimed_alignment(
     blocks: list[LyricBlock], audio: Path, job: Path, duration: float, model_size: str, language: str,
-    *, draft: bool = False,
+    *, draft: bool = False, opening_windows: tuple[tuple[float, float], tuple[float, float]] | None = None,
 ) -> tuple[list[CaptionLine], list[dict], str]:
     if _needs_vocal_timing_worker():
         payload = _run_vocal_timing_worker("estimate", {
             "blocks": [block.__dict__ for block in blocks], "audio": str(audio), "job": str(job),
             "duration": duration, "model_size": model_size, "language": language, "draft": draft,
+            "opening_windows": opening_windows,
         })
         return [CaptionLine(**row) for row in payload["captions"]], payload["diagnostics"], payload["device"]
 
@@ -2876,9 +3075,25 @@ def _estimate_untimed_alignment(
     align_language = infer_lyric_language(blocks, language)
     if not align_language:
         raise gr.Error("시간 정보가 없는 가사는 보컬 언어를 지정해야 정렬할 수 있습니다.")
-    samples = decode_audio(str(audio))
+    sample_origin = 0.0
+    if opening_windows is None:
+        samples = decode_audio(str(audio))
+    else:
+        sample_origin, clip_end = opening_windows[0]
+        with tempfile.TemporaryDirectory(prefix="band-opening-") as directory:
+            clip_path = Path(directory) / "opening.wav"
+            run([
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{sample_origin:.6f}",
+                "-i", str(audio), "-t", f"{clip_end - sample_origin:.6f}", "-vn",
+                "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(clip_path),
+            ])
+            samples = decode_audio(str(clip_path))
     text = "\n".join(" ".join(block.sync_text.split()) for block in blocks)
-    deadline = time.monotonic() + min(720, max(90, (3 if draft else 2) * duration))
+    if opening_windows is None:
+        timeout = min(720, max(90, (3 if draft else 2) * duration))
+    else:
+        timeout = min(180, max(90, 3 * (opening_windows[0][1] - opening_windows[0][0])))
+    deadline = time.monotonic() + timeout
 
     def check_time(*_):
         if time.monotonic() > deadline:
@@ -2906,6 +3121,21 @@ def _estimate_untimed_alignment(
         ]
         return align_cover_vocal_anchors([caption], words, duration)[0]
 
+    def compare_opening(model, windows):
+        trials = []
+        for start, end in windows:
+            clip = samples[round((start - sample_origin) * 16000):round((end - sample_origin) * 16000)]
+            matched = model.align(
+                clip, text, language=align_language, original_split=True, regroup=False,
+                nonspeech_skip=2.0, progress_callback=check_time, verbose=None,
+            )
+            segments = matched.to_dict()["segments"] if matched else []
+            if len(segments) != len(blocks):
+                break
+            local, checks = _review_reference_trial(blocks, segments, len(clip) / 16000)
+            trials.append(([replace(cue, start=cue.start + start, end=cue.end + start) for cue in local], checks))
+        return _compare_cover_opening_trials(trials)
+
     if _preloaded_vocal_device:
         device_options = [(_preloaded_vocal_device, "")]
     else:
@@ -2929,6 +3159,9 @@ def _estimate_untimed_alignment(
             model.model_size_or_path = model_size
             model.transcribe_original = model.transcribe
             model.align = MethodType(stable_align, model)
+            if opening_windows is not None:
+                captions, diagnostics = compare_opening(model, opening_windows)
+                break
             segments = align(model)
             if draft:
                 captions, diagnostics = _review_reference_trial(blocks, segments, duration)
@@ -2969,7 +3202,10 @@ def _estimate_untimed_alignment(
         except (RuntimeError, OSError, ValueError) as exc:
             if device == "cpu" or _preloaded_vocal_device:
                 raise gr.Error(f"가사 원문 정렬에 실패했습니다: {exc}") from exc
-    diagnostic_file = "original_alignment.json" if draft else "direct_alignment.json"
+    diagnostic_file = (
+        "cover_opening_alignment.json" if opening_windows is not None else
+        "original_alignment.json" if draft else "direct_alignment.json"
+    )
     (job / diagnostic_file).write_text(
         json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding="utf-8",
     )
@@ -3034,7 +3270,11 @@ def _reference_draft_candidates(
         usable.append(replace(caption, lyric_index=index, end=end, review_reason=reason))
 
     if not usable or supported * 2 < len(candidates):
-        raise gr.Error("원곡에서 가사를 확인할 수 있는 줄이 너무 적습니다. 곡과 버전이 맞는 원곡을 확인하세요.")
+        raise gr.Error(
+            f"원곡 보컬에서 가사 {supported}/{len(candidates)}줄만 확인했습니다. "
+            "이 결과만으로 원곡 버전이 다르다고 판단할 수는 없습니다. "
+            "가사 원문과 보컬 언어를 확인하거나 시간 가사(LRC)를 입력하세요."
+        )
     validate_caption_sequence(usable, len(usable))
     return usable, unplaced
 
@@ -3088,10 +3328,14 @@ def make_cover_captions(
     original_draft = None
     unplaced = []
     notes = []
-    if reference_file or reference_youtube_url.strip():
-        reference_audio, note, artist, song_title = prepare_reference_audio(
-            reference_file, reference_youtube_url, artist, song_title, duration, job
-        )
+    if reference_file or reference_youtube_url or (artist and song_title):
+        try:
+            reference_audio, note, artist, song_title = prepare_reference_audio(
+                reference_file, reference_youtube_url, artist, song_title, job
+            )
+        except OfficialReferenceNotFound as exc:
+            notes.append(f"{exc} 원곡 없이 정렬합니다.")
+    if reference_audio is not None:
         reference_duration = ffprobe_duration(reference_audio)
         notes.append(note)
 
@@ -3111,9 +3355,10 @@ def make_cover_captions(
                 artist, song_title, reference_duration or duration, len(blocks)
             )
             notes.append(note)
-        if lrc:
-            baseline, _, _ = align_blocks_to_lrc(blocks, lrc, reference_duration or 24 * 3600)
-        elif reference_audio is not None and reference_duration is not None:
+        baseline, lrc_score, _ = verified_lrclib_timing(blocks, lrc, reference_duration or 24 * 3600)
+        if lrc and not baseline:
+            notes.append(f"LRCLIB 가사 불일치로 제외 (일치도 {lrc_score:.2f})")
+        if not baseline and reference_audio is not None and reference_duration is not None:
             reference_vocals = reference_audio
             if separate_first:
                 try:
@@ -3129,7 +3374,7 @@ def make_cover_captions(
             original_draft, unplaced = _reference_draft_candidates(candidates, diagnostics)
             baseline = original_draft
             notes.append(f"원곡 LRC 초안 {len(baseline)}/{len(blocks)}줄 ({model_size}, {device.upper()})")
-        else:
+        elif not baseline:
             vocal_audio = _cover_vocal_audio(video, job, separate_first, notes)
             captions, note = align_cover_from_untimed_lyrics(
                 blocks, vocal_audio, job, duration, model_size, language
@@ -3139,6 +3384,8 @@ def make_cover_captions(
     validate_caption_sequence(baseline, len(baseline))
     reference_tolerance = 0.0
     mapping_needs_review = False
+    reference_captions = baseline
+    opening_plan = None
     if reference_audio is not None:
         performance_audio = job / "performance_22050.wav"
         extract_alignment_audio(video, performance_audio)
@@ -3149,6 +3396,7 @@ def make_cover_captions(
             # Windowed audio activity and recognized word times have limited onset precision.
             reference_tolerance = 0.35
             notes.append(note)
+            opening_plan = _plan_cover_opening(reference_captions, baseline, duration)
             if original_draft is not None:
                 report_path = job / "dtw" / "alignment_candidates.json"
                 report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
@@ -3179,20 +3427,37 @@ def make_cover_captions(
         except (RuntimeError, OSError, wave.Error) as exc:
             notes.append(f"발성 구간 검사 생략: {exc}")
     captions = align_cover_vocal_anchors(
-        baseline, words, duration, activity, preserve_reference_within=reference_tolerance
+        baseline, words, duration, activity, preserve_reference_within=reference_tolerance,
+        frozen_prefix=opening_plan.count if opening_plan else 0,
     )
+    if opening_plan is not None:
+        opening_blocks = alignment_blocks[:opening_plan.count]
+        try:
+            checked, report, device = _estimate_untimed_alignment(
+                opening_blocks, vocal_audio, job, duration, model_size, detected_language,
+                opening_windows=opening_plan.windows,
+            )
+            captions, count = _apply_cover_opening(reference_captions, captions, opening_plan, checked, report)
+            if count:
+                notes.append(f"초반 보컬 두 구간 확인 {count}/{opening_plan.count}줄 ({device.upper()})")
+            else:
+                notes.append("초반 보컬 시각이 확인되지 않아 자동 보정을 적용하지 않음")
+        except (gr.Error, RuntimeError, OSError, ValueError) as exc:
+            captions, _ = _apply_cover_opening(reference_captions, captions, opening_plan, [], [])
+            notes.append(f"초반 보컬 재검증 실패: {exc}")
     validate_caption_sequence(captions, len(baseline))
     if original_draft is not None:
         adjusted = []
         for caption, mapped in zip(captions, baseline):
             reasons = [caption.review_reason] if caption.review_reason else []
-            if mapping_needs_review and caption.timing_source != "vocal":
+            if mapping_needs_review and caption.timing_source not in ("vocal", "opening-vocal"):
                 reasons.append("원곡과 공연 사이 시간 변환이 불확실")
             if caption.timing_source == "interpolated":
                 reasons.append("인접 보컬 기준점 사이를 보간함")
             if caption.timing_source == "vocal" and abs(caption.start - mapped.start) > 0.9:
                 reasons.append("원곡 변환 시각과 공연 보컬 시각이 다름")
-            adjusted.append(replace(caption, timing_source="original-draft", review_reason=" · ".join(reasons)))
+            source = "opening-vocal" if caption.timing_source == "opening-vocal" else "original-draft"
+            adjusted.append(replace(caption, timing_source=source, review_reason=" · ".join(reasons)))
         captions = adjusted
         _write_reference_draft_lrc(job / "original-draft.lrc", original_draft, artist, song_title)
         (job / "unplaced_reference_lyrics.json").write_text(
@@ -3201,7 +3466,7 @@ def make_cover_captions(
         review_count = len(unplaced) + sum(bool(caption.review_reason) for caption in captions)
         notes.insert(0, f"검토용 공연 자막 {len(captions)}줄 · 검토 {review_count}줄 (미배치 {len(unplaced)}줄)")
         return captions, " / ".join(notes)
-    direct = sum(caption.timing_source == "vocal" for caption in captions)
+    direct = sum(caption.timing_source in ("vocal", "opening-vocal") for caption in captions)
     interpolated = sum(caption.timing_source == "interpolated" for caption in captions)
     notes.insert(0, f"보컬 기준점 {direct}/{len(captions)} · 구간 보간 {interpolated} · 참조 유지 {len(captions) - direct - interpolated}")
     return captions, " / ".join(notes)
@@ -3258,6 +3523,8 @@ def create_subtitles(
     position_x: float = 50,
     position_y: float = 90,
     position_anchor: str = "2",
+    *,
+    prompt_reference_choice: bool = False,
 ) -> tuple[str | None, str | None, str | None, str, str]:
     try:
         return _create_subtitles_impl(
@@ -3292,6 +3559,11 @@ def create_subtitles(
             position_y,
             position_anchor,
         )
+    except ReferenceChoiceRequired as exc:
+        if prompt_reference_choice:
+            raise
+        choices = " / ".join(f"{label}: {url}" for label, url in exc.choices)
+        return None, None, None, f"{exc} {choices}", ""
     except gr.Error as exc:
         return None, None, None, f"오류: {exc}", ""
     except Exception as exc:
@@ -3378,7 +3650,6 @@ def _create_subtitles_impl(
                 reference_youtube_url,
                 artist,
                 song_title,
-                duration,
                 job,
             )
             reference_duration = ffprobe_duration(reference_audio)
@@ -3406,13 +3677,12 @@ def _create_subtitles_impl(
                     f'YouTube metadata "{reference_artist} - {reference_title}" / '
                     f"{lrc_status}"
                 )
-            if lrc_text:
-                reference_captions, avg_score, lrc_count = align_blocks_to_lrc(
-                    lyric_blocks,
-                    lrc_text,
-                    reference_duration,
-                )
-            else:
+            reference_captions, avg_score, lrc_count = verified_lrclib_timing(
+                lyric_blocks, lrc_text, reference_duration,
+            )
+            if lrc_text and not reference_captions:
+                lrc_status += f" / LRCLIB 가사 불일치로 제외 (일치도 {avg_score:.2f})"
+            if not reference_captions:
                 (
                     reference_captions,
                     segments,
@@ -3665,6 +3935,7 @@ def subtitle_style_preview(
 def timeline_rows(captions: list[dict], filter_mode: str) -> list[list[str]]:
     labels = {
         "vocal": "보컬 기준점",
+        "opening-vocal": "초반 보컬 교차 확인",
         "forced": "가사 원문 정렬",
         "interpolated": "검토 · 보간",
         "reference": "검토 · 참조",
@@ -3688,12 +3959,15 @@ _subtitle_jobs_lock = Lock()
 
 
 def _needs_vocal_timing_worker() -> bool:
-    return (os.name == "nt" and sys.argv[1:2] != ["--vocal-timing-worker"]
-            and Path(sys.executable).with_name("python311._pth").is_file())
+    mode = sys.argv[1:2]
+    return (
+        os.name == "nt" and mode != ["--vocal-timing-worker"]
+        and (mode == ["--subtitle-worker"] or Path(sys.executable).with_name("python311._pth").is_file())
+    )
 
 
 def _run_vocal_timing_worker(operation: str, arguments: dict) -> dict:
-    # Packaged PyTorch and CTranslate2 are kept apart during model initialization.
+    # Initialize CTranslate2 before Gradio and PyTorch load their native libraries.
     with tempfile.TemporaryDirectory(prefix="band-vocal-timing-") as directory:
         request = Path(directory) / "request.json"
         result = Path(directory) / "result.json"
@@ -3746,7 +4020,7 @@ def _terminate_subtitle_worker(process: subprocess.Popen) -> None:
         process.wait()
 
 
-def _run_subtitle_worker(args: tuple, stopped: Event) -> list | None:
+def _run_subtitle_worker(args: tuple, stopped: Event) -> list | dict | None:
     # A process boundary lets cancellation interrupt native GPU/CPU inference and FFmpeg.
     with tempfile.TemporaryDirectory(prefix="band-lyric-sync-") as directory:
         request_path = Path(directory) / "request.json"
@@ -3792,9 +4066,20 @@ def stop_subtitle_job(request: gr.Request) -> None:
         gr.Info("작업을 중단하는 중입니다.")
 
 
-def _studio_status_only(status: str) -> tuple:
+def _studio_status_only(status: str, reference_choices=None) -> tuple:
     skip = gr.skip()
-    return (skip, skip, skip, skip, status, skip, skip, skip, skip, skip)
+    choices = (
+        gr.update(choices=reference_choices, value=None, visible=True)
+        if reference_choices else skip
+    )
+    return (skip, skip, skip, skip, status, skip, skip, skip, skip, skip, choices)
+
+
+def subtitle_worker_result(args: list) -> tuple | dict:
+    try:
+        return create_subtitles(*args, prompt_reference_choice=True)
+    except ReferenceChoiceRequired as exc:
+        return {"status": str(exc), "reference_choices": exc.choices}
 
 
 def create_subtitles_for_studio(request: gr.Request, *args):
@@ -3811,6 +4096,8 @@ def create_subtitles_for_studio(request: gr.Request, *args):
             del _active_subtitle_jobs[request.session_hash]
     if result is None or stopped.is_set():
         return _studio_status_only("자막 작업을 중단했습니다.")
+    if isinstance(result, dict):
+        return _studio_status_only(result["status"], [tuple(choice) for choice in result["reference_choices"]])
     ass, srt, mp4, status, _preview = result
     captions = []
     draft_files = [None, None]
@@ -3826,7 +4113,8 @@ def create_subtitles_for_studio(request: gr.Request, *args):
     filter_mode = "전체"
     downloads = [gr.update(value=path, interactive=bool(path)) for path in (ass, srt, mp4)]
     extras = [gr.update(value=path, interactive=bool(path), visible=bool(path)) for path in draft_files]
-    return (*downloads, mp4, status, captions, filter_mode, timeline_rows(captions, filter_mode), *extras)
+    return (*downloads, mp4, status, captions, filter_mode, timeline_rows(captions, filter_mode), *extras,
+            gr.update(choices=[], value=None, visible=False))
 
 
 def selected_timestamp(captions: list[dict], filter_mode: str, event: gr.SelectData) -> float:
@@ -3883,7 +4171,9 @@ def build_app() -> gr.Blocks:
                         reference_file = gr.File(
                             label="원곡 파일", file_types=["audio", "video"], type="filepath", elem_id="studio-reference"
                         )
-                        reference_youtube_url = gr.Textbox(label="원곡 YouTube URL", placeholder="https://www.youtube.com/…")
+                        reference_youtube_url = gr.Textbox(
+                            label="원곡 YouTube URL", placeholder="비워두면 아티스트와 곡 제목으로 자동 검색",
+                        )
                         lrclib_autocomplete = gr.Button("LRCLIB 곡 정보 찾기", size="sm")
                         use_lrclib = gr.Checkbox(label="LRCLIB에서 시간 정보 찾기", value=True)
                         lookup_status = gr.Textbox(label="검색 결과", interactive=False)
@@ -3969,6 +4259,7 @@ def build_app() -> gr.Blocks:
                     original_lrc_file = gr.DownloadButton("원곡 LRC 초안", interactive=False, visible=False)
                     review_csv_file = gr.DownloadButton("검토표 CSV", interactive=False, visible=False)
                 status = gr.Textbox(label="작업 상태", lines=2, max_lines=4, interactive=False, elem_id="studio-status")
+                reference_choice = gr.Dropdown(label="공식 원곡 버전", choices=[], visible=False, interactive=True)
                 filter_mode = gr.Radio(["전체", "검토 필요"], label="자막 타임라인", value="전체")
                 timeline = gr.Dataframe(
                     headers=["번호", "시작", "종료", "가사", "근거"], datatype="str", value=[],
@@ -3992,8 +4283,11 @@ def build_app() -> gr.Blocks:
                 position_x, position_y, position_anchor,
             ],
             outputs=[ass_file, srt_file, mp4_file, preview, status, captions, filter_mode, timeline,
-                     original_lrc_file, review_csv_file],
+                     original_lrc_file, review_csv_file, reference_choice],
             show_progress="minimal",
+        )
+        reference_choice.input(
+            lambda url: url or gr.skip(), inputs=reference_choice, outputs=reference_youtube_url, queue=False,
         )
         stop.click(stop_subtitle_job, queue=False, show_progress="hidden")
         filter_mode.input(timeline_rows, inputs=[captions, filter_mode], outputs=timeline, queue=False)
@@ -4029,7 +4323,7 @@ if __name__ == "__main__":
     elif len(sys.argv) == 4 and sys.argv[1] == "--subtitle-worker":
         request_path, result_path = map(Path, sys.argv[2:])
         args = json.loads(request_path.read_text(encoding="utf-8"))
-        result_path.write_text(json.dumps(create_subtitles(*args)), encoding="utf-8")
+        result_path.write_text(json.dumps(subtitle_worker_result(args)), encoding="utf-8")
     elif len(sys.argv) == 4 and sys.argv[1] == "--vocal-timing-worker":
         request_path, result_path = map(Path, sys.argv[2:])
         request = json.loads(request_path.read_text(encoding="utf-8"))
