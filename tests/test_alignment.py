@@ -18,6 +18,13 @@ class AlignmentTests(unittest.TestCase):
                 app.CaptionLine(4, 4, "three", sync_text="three"),
             ]
             report = [{"issues": []}, {"issues": ["inconsistent timing"]}, {"issues": ["invalid timing"]}]
+            performance = [app.replace(cue, start=cue.start + 2, end=cue.end + 2) for cue in original]
+
+            def estimate(*args, **kwargs):
+                if kwargs.get("draft"):
+                    return original, report, "cpu"
+                return performance, [{"issues": []}, {"issues": [], "method": "context"},
+                                     {"issues": ["missing lyric context"]}], "cpu"
 
             def move(captions, *args, **kwargs):
                 return [app.replace(c, start=c.start + 2, end=c.end + 2) for c in captions], "matched"
@@ -28,7 +35,7 @@ class AlignmentTests(unittest.TestCase):
                 patch.object(app, "ffprobe_duration", return_value=9),
                 patch.object(app, "fetch_lrclib_synced_lyrics",
                              return_value=("[00:01.00]xxxxx\n[00:02.00]yyyyy\n[00:03.00]zzzzz", "same-title LRC")),
-                patch.object(app, "_estimate_untimed_alignment", return_value=(original, report, "cpu")) as force,
+                patch.object(app, "_estimate_untimed_alignment", side_effect=estimate) as force,
                 patch.object(app, "align_cover_from_untimed_lyrics") as direct,
                 patch.object(app, "extract_alignment_audio"),
                 patch.object(app, "warp_captions_with_dtw", side_effect=move),
@@ -42,13 +49,17 @@ class AlignmentTests(unittest.TestCase):
                 )
             direct.assert_not_called()
             prepare.assert_called_once_with(None, "", "band", "song", job)
-            self.assertEqual(force.call_args.args[1], Path("original.wav"))
-            self.assertTrue(force.call_args.kwargs["draft"])
+            first, second = force.call_args_list
+            self.assertEqual(first.args[1], Path("original.wav"))
+            self.assertTrue(first.kwargs["draft"])
+            self.assertEqual(second.args[1], Path("performance.wav"))
+            self.assertIsNone(second.kwargs["search_hints"])
+            self.assertEqual(second.kwargs["catalog_groups"], [(0, 2, 3, 6)])
             self.assertIn("미배치 1줄", status)
             self.assertIn("LRCLIB 가사 불일치", status)
             self.assertEqual([(c.lyric_index, c.start, c.text) for c in captions],
                              [(1, 3, "one"), (2, 5, "two\ntranslation")])
-            self.assertIn("두 번 정렬한 시간이 다름", captions[1].review_reason)
+            self.assertEqual(captions[1].timing_source, "context-vocal")
             lrc = (job / "original-draft.lrc").read_text(encoding="utf-8")
             self.assertIn("[00:01.00]one", lrc)
             self.assertIn("[00:03.00]two\ntranslation", lrc)
@@ -59,12 +70,7 @@ class AlignmentTests(unittest.TestCase):
             self.assertEqual(review[-1][:4], ["3", "", "", "three"])
             self.assertEqual(app.selected_timestamp(unplaced, "검토 필요", SimpleNamespace(index=0)), -1)
             app.write_srt(captions, job / "review.srt")
-            self.assertIn("[검토 02]", (job / "review.srt").read_text(encoding="utf-8"))
-            app.write_ass(captions, job / "review.ass", "Test", "Arial", 48, "Bottom center",
-                          "#FFFFFF", "#000000", 2.5, 1, 70)
-            ass = (job / "review.ass").read_text(encoding="utf-8-sig")
-            self.assertIn("Style: Review,Arial,48,&H0065D8FF", ass)
-            self.assertIn(",Review,,0,0,0,,[검토 02]", ass)
+            self.assertNotIn("three", (job / "review.srt").read_text(encoding="utf-8"))
 
     def test_reference_draft_rejects_mostly_unsupported_matches(self):
         captions = [app.CaptionLine(1, 3, "text"), app.CaptionLine(4, 6, "other")]
@@ -80,6 +86,195 @@ class AlignmentTests(unittest.TestCase):
             blocks, "[00:10.00]quiet skies\n[00:12.00]under water", 100,
         )
         self.assertEqual([caption.start for caption in matched], [10, 12])
+
+    def test_catalog_requires_artist_song_album_and_close_reference_duration(self):
+        studio = {
+            "artistName": "Band 5", "trackName": "Song", "albumName": "Studio Album",
+            "duration": 202, "syncedLyrics": "[00:10.00]studio",
+        }
+        wrong = [
+            {**studio, "artistName": "Another Band", "duration": 206},
+            {**studio, "albumName": "Studio Album (Live)", "duration": 206},
+            {**studio, "duration": 245},
+        ]
+        with patch.object(app, "search_lrclib_candidates", return_value=([*wrong, studio], "")):
+            lyrics, note = app._catalog_lyrics("Band5", "Song", "Studio Album", 206)
+        self.assertEqual(lyrics, studio["syncedLyrics"])
+        self.assertIn("4.0초", note)
+        with patch.object(app, "search_lrclib_candidates", return_value=(wrong, "")):
+            with self.assertRaisesRegex(app.gr.Error, "대체하지 않았습니다"):
+                app._catalog_lyrics("Band5", "Song", "Studio Album", 206)
+
+    def test_catalog_corrections_keep_text_and_time_paired_and_vocables_blank(self):
+        rules = app._catalog_overrides("[replace] kept playing => Keep playing")
+        cues = app._catalog_captions(
+            "[00:10.00]Kept playing\n[00:12.00]Whoa\n[00:17.00]Next words\n[00:20.00]", 25, rules,
+        )
+        self.assertEqual(
+            [(cue.lyric_index, cue.start, cue.end, cue.text, cue.sync_text) for cue in cues],
+            [(1, 10, 12, "Keep playing", "Keep playing"), (3, 17, 20, "Next words", "Next words")],
+        )
+        self.assertIsNone(app._catalog_overrides("an ordinary manual lyric line"))
+        with self.assertRaisesRegex(app.gr.Error, "원문을 찾지"):
+            app._catalog_captions("[00:10.00]Wrong lyrics", 25, rules)
+
+    def test_context_export_fills_short_gaps_but_not_between_sections_or_at_tail(self):
+        baseline = [
+            app.CaptionLine(10, 13, "first", lyric_index=1),
+            app.CaptionLine(13, 15, "second", lyric_index=2),
+            app.CaptionLine(15.3, 18, "third", lyric_index=4),
+            app.CaptionLine(22, 24, "unsung outro", lyric_index=5),
+        ]
+        local = [app.CaptionLine(10, 12.8, "first"), app.CaptionLine(13, 15.2, "second"),
+                 app.CaptionLine(15.4, 18, "third"), baseline[-1]]
+        result, unplaced, joined = app._export_cover_context(
+            baseline, local, [{"issues": []}] * 3 + [{"issues": ["disagreement"]}],
+        )
+        self.assertEqual(joined, 1)
+        self.assertEqual([c.end for c in result], [13, 15.2, 18])
+        self.assertEqual([c.text for c in result], ["first", "second", "third"])
+        self.assertEqual([row["lyric_index"] for row in unplaced], [5])
+
+    def test_context_recovers_a_shifted_group_but_not_an_isolated_repeat(self):
+        blocks = [app.LyricBlock(str(i), str(i)) for i in range(6)]
+        hints = [(10 + 5 * i, 12 + 5 * i) for i in range(6)]
+        initial = [app.CaptionLine(a, b, block.text) for (a, b), block in zip(hints, blocks)]
+        initial_reports = [{"issues": []}] * 2 + [{"issues": ["disagreement"]}] * 4
+        sought = []
+
+        def compare(part, windows):
+            sought.append((tuple(block.text for block in part), windows))
+            guesses = {"0": 10, "1": 15, "2": 25, "3": 30, "5": 47}
+            return ([app.CaptionLine(guesses.get(b.text, 0), guesses.get(b.text, 0) + 2, b.text) for b in part],
+                    [{"issues": [] if b.text in guesses else ["missing"]} for b in part])
+
+        cues, reports = app._recover_cover_context(blocks, hints, initial, initial_reports, 58, compare, lambda *_: [])
+        self.assertEqual([cue.start for cue, row in zip(cues, reports) if not row["issues"]], [10, 15, 25, 30])
+        self.assertEqual([row.get("method") for row in reports[2:4]], ["context", "context"])
+        self.assertLess(sought[0][1][0][0], hints[2][0])
+        self.assertIn("missing lyric context", reports[5]["issues"])
+
+    def test_context_hints_keep_missing_draft_text_for_performance_search(self):
+        blocks = [app.LyricBlock(str(i), str(i)) for i in range(1, 5)]
+        first = app.CaptionLine(10, 12, "1", sync_text="1", timing_source="forced", lyric_index=1)
+        later = app.CaptionLine(24, 27, "3", sync_text="3", timing_source="forced", lyric_index=3)
+        hints = app._complete_context_hints(blocks, [first, later], 35)
+        self.assertEqual([(cue.lyric_index, cue.start) for cue in hints], [(1, 10), (2, 17), (3, 24), (4, 29.5)])
+        self.assertEqual(hints[1].timing_source, "")
+
+    def test_reference_transcript_recovers_late_repeat_without_inventing_the_middle(self):
+        phrases = ("bright morning", "quiet river", "middle words never heard", "turn around",
+                   "first chorus arrives", "only the closing verse", "turn around", "last chorus arrives")
+        blocks = [app.LyricBlock(phrase, phrase) for phrase in phrases]
+        words = []
+        for i, at in ((0, 4), (1, 8), (3, 28), (4, 32), (5, 69), (6, 78), (7, 82)):
+            for j, word in enumerate(phrases[i].split()):
+                words.append(app.VocalWord(at + j * 0.3, at + (j + 1) * 0.3, word, 0.93))
+        anchors = app._draft_lyric_anchors(blocks, words, 100)
+        self.assertNotIn(2, anchors)
+        self.assertEqual((anchors[3].start, anchors[6].start), (28, 78))
+        self.assertEqual(anchors[7].start, 82)
+        self.assertEqual(len(set(cue.start for cue in anchors.values())), len(anchors))
+
+    def test_music_consensus_only_places_verified_studio_lyrics_in_stable_windows(self):
+        studio = [app.CaptionLine(t, t + 2, str(i), 0.9, timing_source="draft-transcript", lyric_index=i)
+                  for i, t in enumerate((3, 20, 40, 55), 1)]
+        baseline = [app.replace(cue, start=cue.start + 10, end=cue.end + 10) for cue in studio]
+        x = app.np.arange(61, dtype=float)
+        first = x + 10
+        second = first + app.np.where(x < 10, 5.0, app.np.where(x >= 51, 0.35, 0.3))
+        checked, reports = app._draft_audio_consensus(
+            studio, baseline, baseline, [{"issues": ["no performance words"]}] * 4,
+            x, first, second,
+        )
+        output, missing, _ = app._export_cover_context(baseline, checked, reports)
+        self.assertEqual([cue.lyric_index for cue in output], [2, 3, 4])
+        self.assertEqual([row["lyric_index"] for row in missing], [1])
+        self.assertTrue(all(cue.timing_source == "music-consensus" for cue in output))
+
+    def test_disputed_late_timing_searches_both_candidates_but_needs_lyric_context(self):
+        cues = [app.CaptionLine(t, t + 2, str(i), lyric_index=i)
+                for i, t in enumerate((4, 8, 30, 34), 1)]
+        axis = app.np.arange(50, dtype=float)
+        first, second = axis + 5, axis + app.np.where(axis < 20, 5, 11)
+        seen = []
+
+        def check(left, right, windows):
+            seen.append((left, right, windows))
+            return [app.replace(cue, start=cue.start + 9, end=cue.end + 9) for cue in cues[left:right]], [
+                {"issues": []} for _ in cues[left:right]
+            ]
+
+        reports = [{"issues": []}] * 2 + [{"issues": ["uncertain"]}] * 2
+        output, _, found = app._recheck_draft_disagreement(cues, cues, reports, axis, first, second, 66, check)
+        self.assertEqual(found, 2)
+        self.assertEqual([cue.start for cue in output], [4, 8, 39, 43])
+        self.assertEqual(seen[0][0:2], (2, 4))
+        self.assertLess(seen[0][2][0][0], 35)
+        self.assertGreater(seen[0][2][0][1], 47)
+        _, _, isolated = app._recheck_draft_disagreement(
+            cues, cues, reports, axis, first, second, 66,
+            lambda *_: ([app.replace(cues[2], start=39, end=41)], [{"issues": []}]),
+        )
+        self.assertEqual(isolated, 0)
+
+    def test_context_search_timeout_does_not_drop_confirmed_neighboring_lines(self):
+        blocks = [app.LyricBlock(str(i), str(i)) for i in range(3)]
+        hints = [(5, 8), (9, 12), (13, 16)]
+        initial = [app.CaptionLine(*hint, block.text, lyric_index=i)
+                   for i, (hint, block) in enumerate(zip(hints, blocks), 1)]
+        report = [{"issues": []}, {"issues": []}, {"issues": ["inconsistent timing"]}]
+        with patch.object(app, "_context_window_results", side_effect=TimeoutError):
+            checked, reports = app._recover_cover_context(blocks, hints, initial, report, 20, None, None)
+        cues, unplaced, _ = app._export_cover_context(initial, checked, reports)
+        self.assertEqual([cue.lyric_index for cue in cues], [1, 2])
+        self.assertEqual([row["lyric_index"] for row in unplaced], [3])
+
+    def test_low_word_scores_need_a_three_line_timing_agreement(self):
+        cues = [app.CaptionLine(i * 4, i * 4 + 3, str(i), lyric_index=i) for i in range(1, 6)]
+        reports = [{"issues": ["low word evidence"], "word_probability": 0.27,
+                    "wide": [cue.start - 0.10, cue.end], "narrow": [cue.start, cue.end]}
+                   for cue in cues]
+        reports[3]["wide"][0] -= 2
+        placed, missed, _ = app._export_cover_context(cues, cues, reports)
+        self.assertEqual([cue.lyric_index for cue in placed], [1, 2, 3])
+        self.assertTrue(all(cue.timing_source == "context-agreement" for cue in placed))
+        self.assertEqual([row["lyric_index"] for row in missed], [4, 5])
+
+    def test_explicit_timing_review_remains_visible_in_subtitle_exports(self):
+        cue = app.CaptionLine(3, 5, "lyrics", review_reason="timing review", lyric_index=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            srt_path, ass_path = (Path(tmp) / name for name in ("review.srt", "review.ass"))
+            app.write_srt([cue], srt_path)
+            app.write_ass([cue], ass_path, "Test", "Arial", 48, "Bottom center",
+                          "#FFFFFF", "#000000", 2.5, 1, 70)
+            self.assertIn("[검토 02]", srt_path.read_text(encoding="utf-8"))
+            ass = ass_path.read_text(encoding="utf-8-sig")
+            self.assertIn("Style: Review,Arial,48,&H0065D8FF", ass)
+            self.assertIn(",Review,,0,0,0,,[검토 02]", ass)
+
+    def test_cover_automatically_loads_verified_catalog_without_manual_lyrics(self):
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder)
+            with (
+                patch.object(app, "prepare_reference_audio", return_value=(Path("studio.wav"), "official", "Band", "Song")),
+                patch.object(app, "ffprobe_duration", return_value=15),
+                patch.object(app, "_catalog_reference_metadata", return_value=("Band", "Song", "Album")),
+                patch.object(app, "_catalog_lyrics", return_value=("[00:02.00]one\n[00:04.00]two\n[00:06.00]", "verified")),
+                patch.object(app, "extract_alignment_audio"),
+                patch.object(app, "warp_captions_with_dtw", side_effect=lambda cues, *_a, **_kw: (cues, "mapped")),
+                patch.object(app, "_cover_vocal_audio", return_value=Path("vocals.wav")),
+                patch.object(app, "_estimate_untimed_alignment", return_value=(
+                    [app.CaptionLine(2, 4, "one"), app.CaptionLine(4, 6, "two")], [{"issues": []}] * 2, "cpu",
+                )) as estimate,
+            ):
+                cues, status = app.make_cover_captions(
+                    Path("video.mp4"), None, "url", "Band", "Song", "",
+                    "Blank-line blocks", "Line 1", True, "small", "en", False, 15, job,
+                )
+            self.assertEqual([cue.text for cue in cues], ["one", "two"])
+            self.assertEqual(estimate.call_args.kwargs["catalog_groups"], [(0, 2, 2, 6)])
+            self.assertIn("verified", status)
 
     def test_reference_draft_moves_an_inflated_opening_to_first_supported_word(self):
         captions, diagnostics = app._review_reference_trial(
@@ -112,6 +307,70 @@ class AlignmentTests(unittest.TestCase):
         drifting = mapped[:5] + [app.replace(cue, start=cue.start + i * 3, end=cue.end + i * 3)
                                   for i, cue in enumerate(mapped[5:])]
         self.assertIsNone(app._plan_cover_opening(reference, drifting, 100))
+
+    def test_sparse_reference_opening_uses_stable_audio_map_not_guessed_subtitles(self):
+        reference = [app.CaptionLine(start, start + 1, str(i), lyric_index=i)
+                     for i, start in enumerate((2, 6, 9, 16), 1)]
+        ref_axis = app.np.arange(100, dtype=float)
+        mapped = reference[:]
+        stable = ref_axis + app.np.where(ref_axis < 20, 0, 12)
+        plan = app._plan_sparse_cover_opening(reference, mapped, 120, ref_axis, stable)
+        self.assertEqual((plan.count, plan.offset), (4, 12))
+        self.assertLess(plan.windows[0][0], plan.windows[1][0])
+        self.assertIsNone(app._plan_sparse_cover_opening(reference, mapped, 120, ref_axis, ref_axis * 2))
+        self.assertIsNone(app._plan_sparse_cover_opening(reference[1:], mapped[1:], 120, ref_axis, stable))
+
+    def test_verified_opening_takes_priority_over_an_unconfirmed_provisional_neighbor(self):
+        source = [app.CaptionLine(t, t + 1, str(i), lyric_index=i) for i, t in enumerate((2, 7, 12), 1)]
+        baseline = [app.CaptionLine(t, t + 1, str(i), lyric_index=i)
+                    for i, t in enumerate((2, 9, 15, 17, 45), 1)]
+        plan = app.CoverOpeningPlan(3, 11, ((5, 36), (8, 32)))
+        opening = [app.replace(c, start=t, end=t + 1) for c, t in zip(baseline[:4], (13, 18, 23, 25))]
+        report = [{"issues": ["insufficient"]}] * 4 + [{"issues": []}]
+        checked, _, count = app._merge_context_opening(source, baseline, plan, baseline, report,
+                                                        opening, [{"issues": []}] * 4)
+        self.assertEqual(count, 4)
+        self.assertEqual([c.start for c in checked], [13, 18, 23, 25, 45])
+
+    def test_detects_prepended_unmatched_audio_but_not_an_outro(self):
+        rng = app.np.random.default_rng(7)
+        feature_rate = 10
+        song = app.np.eye(12, dtype=float)[:, rng.integers(0, 12, 64)].repeat(feature_rate, axis=1)
+        extra = app.np.eye(12, dtype=float)[:, rng.integers(0, 12, 12)].repeat(feature_rate, axis=1)
+        before = app.np.concatenate((extra, song), axis=1)
+        after = app.np.concatenate((song, extra), axis=1)
+        self.assertAlmostEqual(app._detect_performance_lead_in(song, before, feature_rate, 18), 12, delta=0.4)
+        self.assertEqual(app._detect_performance_lead_in(song, after, feature_rate, 18), 0)
+
+    def test_lead_in_detection_rejects_two_equally_good_starts(self):
+        rng = app.np.random.default_rng(19)
+        song = app.np.eye(12, dtype=float)[:, rng.integers(0, 12, 49)].repeat(10, axis=1)
+        extended = app.np.concatenate((app.np.zeros((12, 80)), song, song), axis=1)
+        self.assertEqual(app._detect_performance_lead_in(song, extended, 10, 60), 0)
+
+    def test_dtw_lead_in_uses_shorter_alignment_and_restores_original_timestamps(self):
+        ref_features = app.np.ones((12, 2500))
+        perf_features = app.np.ones((12, 4000))
+        ref_axis = app.np.array([0.0, 49.0])
+        performance_axis = app.np.array([0.0, 49.0])
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("librosa.load", side_effect=[(app.np.ones(50 * 22050), 22050),
+                                               (app.np.ones(80 * 22050), 22050)]),
+            patch.object(app, "_music_sync_features", side_effect=[(ref_features, ref_features),
+                                                                   (perf_features, perf_features)]),
+            patch.object(app, "_detect_performance_lead_in", return_value=30.0),
+            patch.object(app, "_multiscale_dtw_time_map",
+                         return_value=(ref_axis, performance_axis, 0, ref_features, ref_features)) as multiscale,
+            patch.object(app, "_legacy_dtw_time_map", side_effect=ValueError("unavailable")),
+        ):
+            output = Path(directory)
+            _, mapped, status = app.build_dtw_time_map(Path("reference.wav"), Path("concert.wav"), output)
+            report = app.json.loads((output / "alignment_candidates.json").read_text(encoding="utf-8"))
+        self.assertEqual(multiscale.call_args.args[2].shape, ref_features.shape)
+        self.assertEqual(mapped.tolist(), [30.0, 79.0])
+        self.assertEqual(report["performance_lead_in_seconds"], 30.0)
+        self.assertIn("정렬에서만 제외", status)
 
     def test_opening_trials_reject_timing_disagreement_and_weak_words(self):
         wide = [app.CaptionLine(14.5, 20, "first line", 0.6),
@@ -734,6 +993,31 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual(found, [official])
         self.assertIn('"Flower" official audio', lookup.call_args_list[1].args[0][0])
         self.assertEqual(lookup.call_args_list[2].args[0], [app._reference_url(official["id"])])
+
+    def test_official_demo_is_not_used_as_a_studio_reference(self):
+        studio = {
+            "id": "abcdefghijk", "title": "Song", "track": "Song", "channel": "Band",
+            "channel_is_verified": True, "duration": 200,
+            "description": "Provided to YouTube by Label\nAuto-generated by YouTube.",
+        }
+        artist_keys, title_keys = app._reference_names("Band"), app._reference_names("Song")
+        self.assertTrue(app._is_official_reference(studio, artist_keys, title_keys))
+        for demo_label in ("Demo", "Original Demo", "\ub370\ubaa8", "\u30c7\u30e2"):
+            with self.subTest(label=demo_label):
+                demo = {**studio, "title": f"Song ({demo_label})", "track": f"Song ({demo_label})"}
+                self.assertFalse(app._is_official_reference(demo, artist_keys, title_keys))
+
+    def test_youtube_falls_back_to_distributor_audio_when_first_results_are_demos(self):
+        studio = {
+            "id": "abcdefghijk", "title": "Song", "track": "Song", "channel": "Band 5",
+            "channel_is_verified": True, "duration": 200,
+            "description": "Provided to YouTube by Label\nAuto-generated by YouTube.",
+        }
+        demo = {**studio, "id": "ABCDEFGHIJK", "title": "Song (Demo)", "track": "Song (Demo)"}
+        with patch.object(app, "_youtube_json_rows", side_effect=[[demo], [demo, studio], [studio]]) as query:
+            self.assertEqual(app._youtube_search_reference("Band5", "Song"), [studio])
+        self.assertIn("Band 5 Provided to YouTube by", query.call_args_list[1].args[0][0])
+        self.assertEqual(query.call_args_list[2].args[0], [app._reference_url(studio["id"])])
 
     def test_reference_selection_never_changes_user_url_and_prompts_on_multiple_official_versions(self):
         version_one = {"id": "abcdefghijk", "title": "Song", "channel": "Band", "duration": 145}
