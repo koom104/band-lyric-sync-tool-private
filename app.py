@@ -6043,7 +6043,7 @@ STUDIO_CSS = """
 .gradio-container {
   --studio-blush: #f9ebe6; --studio-paper: #fff8f4; --studio-ink: #171921;
   --studio-line: #e9dad4; --studio-brand: #aa3a32; --studio-video: #22252e;
-  max-width: min(1640px, 96vw) !important; padding: 12px 24px 16px !important;
+  max-width: min(1680px, 96vw) !important; margin: 0 auto !important; padding: 12px 24px 16px !important;
 }
 .dark .gradio-container, .gradio-container.dark {
   --studio-blush: #2b2325; --studio-paper: #231e21; --studio-ink: #af392e;
@@ -6074,7 +6074,10 @@ STUDIO_CSS = """
 .studio-mode-tabs > .tab-nav button.selected,
 .studio-mode-tabs > .tab-nav button[aria-selected="true"] { background: var(--studio-ink) !important; color: #fff !important; }
 .studio-mode-tabs > .tabitem { padding: 4px 0 0 !important; border: 0 !important; }
-.studio-layout { gap: 22px !important; align-items: stretch !important; }
+.studio-layout {
+  display: grid !important; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) !important;
+  gap: 22px !important; align-items: stretch !important; width: 100% !important;
+}
 .studio-layout > .studio-settings, .studio-layout > .studio-result { gap: 10px; min-width: 0 !important; }
 .studio-settings, .studio-result {
   background: transparent !important; border: 1px solid var(--studio-line) !important;
@@ -6140,7 +6143,7 @@ STUDIO_CSS = """
 }
 @media (max-width: 900px) {
   .gradio-container { padding: 10px 12px 16px !important; }
-  .studio-layout { flex-direction: column; gap: 14px !important; }
+  .studio-layout { grid-template-columns: minmax(0, 1fr) !important; gap: 14px !important; }
   .studio-layout > div { flex-basis: auto !important; width: 100%; }
 }
 """
