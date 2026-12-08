@@ -6043,8 +6043,10 @@ STUDIO_CSS = """
 .gradio-container {
   --studio-blush: #f9ebe6; --studio-paper: #fff8f4; --studio-ink: #171921;
   --studio-line: #e9dad4; --studio-brand: #aa3a32; --studio-video: #22252e;
-  max-width: min(1680px, 96vw) !important; margin: 0 auto !important; padding: 12px 24px 16px !important;
+  max-width: min(1480px, 95vw) !important; width: min(1480px, 95vw) !important;
+  margin: 0 auto !important; padding: 12px 20px 16px !important;
 }
+.gradio-container .contain, .studio-mode-tabs { width: 100% !important; max-width: 100% !important; }
 .dark .gradio-container, .gradio-container.dark {
   --studio-blush: #2b2325; --studio-paper: #231e21; --studio-ink: #af392e;
   --studio-line: #3c3438; --studio-brand: #ff9f93; --studio-video: #14171f;
@@ -6073,10 +6075,10 @@ STUDIO_CSS = """
 }
 .studio-mode-tabs > .tab-nav button.selected,
 .studio-mode-tabs > .tab-nav button[aria-selected="true"] { background: var(--studio-ink) !important; color: #fff !important; }
-.studio-mode-tabs > .tabitem { padding: 4px 0 0 !important; border: 0 !important; }
+.studio-mode-tabs > .tabitem { padding: 8px 0 0 !important; border: 0 !important; width: 100% !important; }
 .studio-layout {
   display: grid !important; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) !important;
-  gap: 22px !important; align-items: stretch !important; width: 100% !important;
+  gap: 20px !important; align-items: stretch !important; width: 100% !important; margin: 0 !important;
 }
 .studio-layout > .studio-settings, .studio-layout > .studio-result { gap: 10px; min-width: 0 !important; }
 .studio-settings, .studio-result {
@@ -6107,6 +6109,7 @@ STUDIO_CSS = """
 
 .studio-actions { display: flex !important; align-items: center !important; gap: 10px !important; flex-wrap: nowrap !important; }
 .studio-actions > * { min-width: 0 !important; }
+.studio-actions label, .studio-actions span { white-space: nowrap !important; }
 .studio-downloads > * { min-width: 0 !important; }
 #studio-generate { flex: 1 1 auto !important; min-height: 40px; white-space: nowrap !important; }
 #studio-stop { flex: 0 0 auto !important; min-width: 84px !important; min-height: 40px; white-space: nowrap !important; }
@@ -6127,7 +6130,7 @@ STUDIO_CSS = """
 #studio-timeline table { table-layout: fixed; font-size: 13px; }
 #studio-timeline td { white-space: pre-wrap; overflow-wrap: anywhere; padding: 5px 8px !important; }
 .subtitle-style-stage {
-  aspect-ratio: var(--aspect); width: min(100%, calc(220px * var(--aspect)));
+  aspect-ratio: var(--aspect); width: min(100%, calc(320px * var(--aspect)));
   container-type: inline-size; position: relative;
   background: #20292b; border-radius: 8px; overflow: hidden; margin: 0 auto 8px;
 }
@@ -6586,7 +6589,7 @@ def build_app() -> gr.Blocks:
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
                         gr.Markdown("## 자막 작업", elem_classes="studio-heading")
                         video = gr.File(label="공연 영상", file_types=["video"], type="filepath",
-                                        height=115, elem_id="studio-input-video")
+                                        height=132, elem_id="studio-input-video")
                         with gr.Row(elem_classes="studio-song-fields"):
                             artist = gr.Textbox(label="아티스트", placeholder="아티스트 이름", min_width=120)
                             song_title = gr.Textbox(label="곡 제목", placeholder="곡 제목", min_width=120)
@@ -6619,7 +6622,7 @@ def build_app() -> gr.Blocks:
                                 use_lrclib = gr.Checkbox(label="LRCLIB에서 시간 정보 찾기", value=True)
                                 lookup_status = gr.Textbox(label="검색 결과", interactive=False)
                         with gr.Row(elem_classes="studio-actions"):
-                            burn_video = gr.Checkbox(label="MP4 굽기", value=True, min_width=95, container=False)
+                            burn_video = gr.Checkbox(label="MP4 굽기", value=True, min_width=115, container=False)
                             create = gr.Button("자막 생성", variant="primary", elem_id="studio-generate")
                             stop = gr.Button("중단", elem_id="studio-stop")
 
@@ -6654,7 +6657,7 @@ def build_app() -> gr.Blocks:
                             file_count="multiple",
                             file_types=["video"],
                             type="filepath",
-                            height=115,
+                            height=132,
                         )
                         batch_table = gr.Dataframe(
                             label="곡 정보 (아티스트·곡 제목을 입력하세요)",
@@ -6665,7 +6668,7 @@ def build_app() -> gr.Blocks:
                             value=[],
                         )
                         with gr.Row(elem_classes="studio-actions"):
-                            batch_burn = gr.Checkbox(label="MP4 굽기", value=True, min_width=95, container=False)
+                            batch_burn = gr.Checkbox(label="MP4 굽기", value=True, min_width=115, container=False)
                             batch_start = gr.Button("일괄 시작", variant="primary", elem_id="studio-generate")
                             batch_stop = gr.Button("중단", elem_id="studio-stop")
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
@@ -6704,10 +6707,11 @@ def build_app() -> gr.Blocks:
                                 value="2", elem_id="studio-position-anchor",
                             )
                         with gr.Row():
-                            primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=100)
-                            outline_color = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=100)
-                            outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.5, step=0.5, min_width=110)
-                            shadow = gr.Slider(label="그림자", minimum=0, maximum=6, value=1, step=0.5, min_width=110)
+                            primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=120)
+                            outline_color = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=120)
+                        with gr.Row():
+                            outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.5, step=0.5, min_width=140)
+                            shadow = gr.Slider(label="그림자", minimum=0, maximum=6, value=1, step=0.5, min_width=140)
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
                         gr.Markdown("## 스타일 미리보기", elem_classes="studio-heading")
                         style_preview = gr.HTML(
