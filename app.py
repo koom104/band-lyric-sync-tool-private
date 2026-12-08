@@ -6043,87 +6043,88 @@ STUDIO_CSS = """
 .gradio-container {
   --studio-blush: #f9ebe6; --studio-paper: #fff8f4; --studio-ink: #171921;
   --studio-line: #e9dad4; --studio-brand: #aa3a32; --studio-video: #22252e;
-  max-width: 1440px !important; padding: 10px 20px 14px !important;
+  max-width: min(1640px, 96vw) !important; padding: 12px 24px 16px !important;
 }
 .dark .gradio-container, .gradio-container.dark {
-  --studio-blush: #392724; --studio-paper: #2d2323; --studio-ink: #121318;
-  --studio-line: #59423f; --studio-brand: #ffa79b; --studio-video: #17191f;
+  --studio-blush: #2b2325; --studio-paper: #231e21; --studio-ink: #af392e;
+  --studio-line: #3c3438; --studio-brand: #ff9f93; --studio-video: #14171f;
 }
 .studio-header {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 6px 0 10px; border-bottom: 1px solid var(--studio-line); margin-bottom: 6px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 6px 0 10px; border-bottom: 1px solid var(--studio-line); margin-bottom: 8px;
 }
 .studio-header-left { display: flex; align-items: center; gap: 12px; }
 .studio-brand-mark {
-  display: grid; place-items: center; flex: 0 0 34px; height: 34px;
-  border-radius: 8px; background: var(--studio-ink); color: #fff;
-  font: 700 17px/1 var(--font);
+  display: grid; place-items: center; flex: 0 0 36px; height: 36px;
+  border-radius: 8px; background: #171921; color: #fff; border: 1px solid var(--studio-line);
+  font: 700 18px/1 var(--font);
 }
-.studio-header h1 { margin: 1px 0 0; font-size: 20px; line-height: 1.15; letter-spacing: 0; }
-.studio-header .studio-brand { color: var(--studio-brand); margin: 0; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
-.studio-header-note { font-size: 12px; color: var(--body-text-color-subdued); margin: 0; }
+.studio-header h1 { margin: 1px 0 0; font-size: 21px; line-height: 1.2; letter-spacing: 0; }
+.studio-header .studio-brand { color: var(--studio-brand); margin: 0; font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; }
+.studio-header-note { font-size: 13px; color: var(--body-text-color-subdued); margin: 0; }
 .studio-mode-tabs > .tab-nav {
-  display: inline-flex; gap: 4px; padding: 3px; border: 1px solid var(--studio-line) !important;
-  border-radius: 8px; background: var(--studio-paper); margin-bottom: 6px;
+  display: inline-flex !important; gap: 6px !important; padding: 4px !important;
+  border: 1px solid var(--studio-line) !important; border-radius: 10px !important;
+  background: var(--studio-paper) !important; margin-bottom: 8px !important;
 }
 .studio-mode-tabs > .tab-nav button {
-  min-height: 30px; padding: 4px 14px; border: 0 !important; border-radius: 6px;
-  font-size: 13px; font-weight: 650;
+  min-height: 32px !important; padding: 5px 16px !important; border: 0 !important;
+  border-radius: 7px !important; font-size: 13px !important; font-weight: 650 !important;
 }
 .studio-mode-tabs > .tab-nav button.selected,
-.studio-mode-tabs > .tab-nav button[aria-selected="true"] { background: var(--studio-ink); color: #fff; }
-.studio-mode-tabs > .tabitem { padding: 6px 0 0 !important; border: 0 !important; }
-.studio-layout { gap: 20px !important; align-items: start !important; }
-.studio-layout > .studio-settings, .studio-layout > .studio-result { gap: 8px; min-width: 0 !important; }
-.studio-settings {
-  background: var(--background-fill-primary); border: 1px solid var(--studio-line);
-  border-radius: 10px; padding: 12px 14px !important;
+.studio-mode-tabs > .tab-nav button[aria-selected="true"] { background: var(--studio-ink) !important; color: #fff !important; }
+.studio-mode-tabs > .tabitem { padding: 4px 0 0 !important; border: 0 !important; }
+.studio-layout { gap: 22px !important; align-items: stretch !important; }
+.studio-layout > .studio-settings, .studio-layout > .studio-result { gap: 10px; min-width: 0 !important; }
+.studio-settings, .studio-result {
+  background: transparent !important; border: 1px solid var(--studio-line) !important;
+  border-radius: 12px !important; padding: 14px 16px !important;
 }
-.studio-result {
-  background: var(--background-fill-primary); border: 1px solid var(--studio-line);
-  border-radius: 10px; padding: 12px 14px !important;
-}
-.studio-heading h2 { font-size: 15px; margin: 0; letter-spacing: 0; }
+.studio-heading h2 { font-size: 15.5px; margin: 0 0 2px; letter-spacing: 0; }
 
 #studio-input-video {
   background: var(--studio-paper); border: 1px dashed var(--studio-line);
-  border-radius: 8px; overflow: hidden; min-height: 0 !important;
+  border-radius: 8px; overflow: visible !important;
 }
 .studio-song-fields > * { min-width: 0 !important; }
 .studio-tabs { border: 0 !important; }
-.studio-tabs .tab-nav {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px;
-  padding: 3px; border: 0; border-radius: 8px; background: var(--studio-blush);
+.studio-tabs > .tab-nav {
+  display: grid !important; grid-template-columns: repeat(4, minmax(0, 1fr)) !important; gap: 4px !important;
+  padding: 4px !important; border: 1px solid var(--studio-line) !important; border-radius: 8px !important;
+  background: var(--studio-blush) !important;
 }
-.studio-tabs .tab-nav button {
-  justify-content: center; min-width: 0; min-height: 30px; padding: 4px;
-  border: 0 !important; border-radius: 6px; color: var(--body-text-color);
-  font-size: 12.5px; font-weight: 650; white-space: normal;
+.studio-tabs > .tab-nav button {
+  justify-content: center; min-width: 0; min-height: 32px !important; padding: 5px 6px !important;
+  border: 0 !important; border-radius: 6px !important; color: var(--body-text-color);
+  font-size: 13px !important; font-weight: 650; white-space: nowrap;
 }
-.studio-tabs .tab-nav button.selected,
-.studio-tabs .tab-nav button[aria-selected="true"] { background: var(--studio-ink); color: #fff; }
-.studio-tabs .tabitem { padding: 8px 0 0 !important; border: 0 !important; }
+.studio-tabs > .tab-nav button.selected,
+.studio-tabs > .tab-nav button[aria-selected="true"] { background: var(--studio-ink) !important; color: #fff !important; }
+.studio-tabs > .tabitem { padding: 10px 0 0 !important; border: 0 !important; }
 
-.studio-actions { display: grid !important; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 8px !important; }
+.studio-actions { display: grid !important; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px !important; }
 .studio-actions > *, .studio-downloads > * { min-width: 0 !important; }
-#studio-generate, #studio-stop { min-height: 38px; }
-#studio-preview { aspect-ratio: 16 / 9; max-height: 270px; min-height: 0; background: var(--studio-video); border-radius: 8px; overflow: hidden; }
-#studio-preview video { aspect-ratio: 16 / 9; max-height: 270px; object-fit: contain; }
+#studio-generate, #studio-stop { min-height: 40px; }
+#studio-preview { aspect-ratio: 16 / 9; max-height: 290px; min-height: 0; background: var(--studio-video); border-radius: 8px; overflow: hidden; }
+#studio-preview video { aspect-ratio: 16 / 9; max-height: 290px; object-fit: contain; }
 #studio-preview svg { color: #acb0bc; }
-#studio-status textarea { font-size: 12.5px; line-height: 1.35; }
+#studio-status textarea { font-size: 13px; line-height: 1.4; }
 .studio-downloads {
-  display: grid !important; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px !important;
+  display: flex !important; flex-wrap: wrap !important; gap: 8px !important;
 }
-.studio-review-head { padding-top: 6px; border-top: 1px solid var(--studio-line); align-items: center; }
+.studio-downloads > * { flex: 1 1 0 !important; min-width: 84px !important; }
+.studio-review-head {
+  display: flex !important; flex-direction: row !important; justify-content: space-between !important;
+  align-items: center !important; padding-top: 8px; border-top: 1px solid var(--studio-line); gap: 12px;
+}
 .studio-review-head .studio-heading { flex: 1 1 auto; }
 .studio-review-head fieldset { flex: 0 0 auto; }
-.studio-downloads > * { min-width: 0 !important; }
-#studio-timeline table { table-layout: fixed; font-size: 12.5px; }
-#studio-timeline td { white-space: pre-wrap; overflow-wrap: anywhere; padding: 4px 6px !important; }
+#studio-timeline table { table-layout: fixed; font-size: 13px; }
+#studio-timeline td { white-space: pre-wrap; overflow-wrap: anywhere; padding: 5px 8px !important; }
 .subtitle-style-stage {
   aspect-ratio: var(--aspect); width: min(100%, calc(220px * var(--aspect)));
   container-type: inline-size; position: relative;
-  background: #20292b; border-radius: 8px; overflow: hidden; margin: 0 auto 6px;
+  background: #20292b; border-radius: 8px; overflow: hidden; margin: 0 auto 8px;
 }
 .subtitle-style-stage span {
   position: absolute; left: var(--x); top: var(--y); width: max-content; max-width: 90%;
@@ -6139,7 +6140,6 @@ STUDIO_CSS = """
   .gradio-container { padding: 10px 12px 16px !important; }
   .studio-layout { flex-direction: column; gap: 14px !important; }
   .studio-layout > div { flex-basis: auto !important; width: 100%; }
-  .studio-downloads { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 """
 
@@ -6509,14 +6509,14 @@ def build_app() -> gr.Blocks:
                     with gr.Column(scale=5, min_width=340, elem_classes="studio-settings"):
                         gr.Markdown("## 자막 작업", elem_classes="studio-heading")
                         video = gr.File(label="공연 영상", file_types=["video"], type="filepath",
-                                        height=78, elem_id="studio-input-video")
+                                        height=115, elem_id="studio-input-video")
                         with gr.Row(elem_classes="studio-song-fields"):
                             artist = gr.Textbox(label="아티스트", placeholder="아티스트 이름", min_width=120)
                             song_title = gr.Textbox(label="곡 제목", placeholder="곡 제목", min_width=120)
                         with gr.Tabs(elem_classes="studio-tabs"):
                             with gr.Tab("가사"):
                                 lyrics = gr.Textbox(
-                                    label="가사 또는 LRC", lines=5, max_lines=7, elem_id="studio-lyrics",
+                                    label="가사 또는 LRC", lines=6, max_lines=8, elem_id="studio-lyrics",
                                     placeholder="비워두면 아티스트·곡명으로 가사를 자동 조회합니다.",
                                 )
                                 with gr.Row():
@@ -6688,7 +6688,7 @@ def build_app() -> gr.Blocks:
                             file_count="multiple",
                             file_types=["video"],
                             type="filepath",
-                            height=82,
+                            height=115,
                         )
                         batch_table = gr.Dataframe(
                             label="곡 정보 (아티스트·곡 제목을 입력하세요)",
