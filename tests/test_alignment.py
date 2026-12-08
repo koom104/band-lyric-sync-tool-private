@@ -1499,6 +1499,58 @@ class AlignmentTests(unittest.TestCase):
         demo = app.build_app()
         self.assertIsNotNone(demo)
 
+    def test_write_ass_blur_gap_fade_and_multi_font_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ass_path = Path(tmp) / "styled.ass"
+            cues = [
+                app.CaptionLine(2.0, 4.0, "첫 줄"),
+                app.CaptionLine(4.2, 6.0, "둘째 줄"),
+                app.CaptionLine(9.0, 12.0, "간주 후 줄"),
+            ]
+            overlay = app._build_overlay_config(
+                True, 50.0, 14.0, 10.0, "#FFFFFF", "#000000", 2.0, 2.0, 4.0, 0.0, 400,
+                "안단테 가을공연", "Malgun Gothic", 42,
+                "{song_title}", "Batang", 84,
+                "{artist}", "Gulim", 46,
+            )
+            resolved = app._resolve_overlay_config(overlay, artist="이준형", song_title="꽃밭")
+            app.write_ass(
+                cues, ass_path, title="꽃밭", font="Malgun Gothic", font_size=48,
+                position="Bottom center", primary_color="#FFFFFF", outline_color="#000000",
+                outline=2.5, shadow=3.0, margin_v=70, shadow_blur=4.0, fade_ms=350, fade_gap=1.0,
+                overlay_config=resolved, video_duration=180.0,
+            )
+            content = ass_path.read_text(encoding="utf-8-sig")
+            self.assertIn(r"{\blur4}{\fad(350,0)}첫 줄", content)
+            self.assertIn(r"{\blur4}{\fad(0,350)}둘째 줄", content)
+            self.assertIn(r"{\blur4}{\fad(350,350)}간주 후 줄", content)
+            self.assertIn("Style: Overlay,", content)
+            self.assertIn(r"\fnBatang\fs84}{\blur4}{\fad(400,400)}꽃밭", content)
+            self.assertIn(r"\fnGulim\fs46}{\blur4}{\fad(400,400)}이준형", content)
+            self.assertIn("0:03:00.00,Overlay", content)
+
+    def test_style_preview_and_batch_per_video_override(self):
+        html_out = app.subtitle_style_preview(
+            "Malgun Gothic", 48, "Bottom center", 70, "#FFFFFF", "#000000",
+            2.5, 4.0, "가사", shadow_blur=5.0, ov_enabled=True,
+            ov_text1="안단테", ov_font1="Malgun Gothic", ov_size1=40,
+            ov_text2="{song_title}", ov_font2="Batang", ov_size2=80,
+        )
+        self.assertIn("rgba(0,0,0,0.45)", html_out)
+        self.assertIn("subtitle-overlay-block", html_out)
+        self.assertIn("Batang", html_out)
+
+        rows = [["C:/v/a.mp4", "이준형", "꽃밭", "auto"]]
+        table, overrides, box_upd = app._batch_save_override(
+            0, rows, {}, "이준형", "꽃밭(수정)", "ko", "커스텀 가사",
+            True, True, "공연", "Malgun Gothic", 40, "{song_title}", "Batang", 80, "{artist}", "Gulim", 44,
+        )
+        self.assertEqual(table[0][2], "꽃밭(수정)")
+        self.assertEqual(table[0][3], "ko")
+        self.assertEqual(overrides["C:/v/a.mp4"]["lyrics"], "커스텀 가사")
+        self.assertTrue(overrides["C:/v/a.mp4"]["ov_custom"])
+        self.assertTrue(box_upd["visible"])
+
 
 if __name__ == "__main__":
     unittest.main()

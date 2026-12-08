@@ -3520,6 +3520,62 @@ def caption_export_text(caption: CaptionLine, index: int) -> str:
     return f"[검토 {caption.lyric_index or index:02}]\n{caption.text}"
 
 
+def _build_overlay_config(
+    enabled: bool,
+    x_percent: float,
+    y_percent: float,
+    line_gap: float,
+    primary_color: str,
+    outline_color: str,
+    outline: float,
+    shadow: float,
+    shadow_blur: float,
+    duration_sec: float,
+    fade_ms: int,
+    text1: str,
+    font1: str,
+    size1: float,
+    text2: str,
+    font2: str,
+    size2: float,
+    text3: str,
+    font3: str,
+    size3: float,
+) -> dict:
+    return {
+        "enabled": bool(enabled),
+        "x_percent": float(x_percent),
+        "y_percent": float(y_percent),
+        "line_gap": float(line_gap),
+        "primary_color": primary_color or "#FFFFFF",
+        "outline_color": outline_color or "#000000",
+        "outline": float(outline),
+        "shadow": float(shadow),
+        "shadow_blur": float(shadow_blur),
+        "duration_sec": float(duration_sec),
+        "fade_ms": int(fade_ms),
+        "lines": [
+            {"text": text1 or "", "font": font1 or "", "size": int(size1)},
+            {"text": text2 or "", "font": font2 or "", "size": int(size2)},
+            {"text": text3 or "", "font": font3 or "", "size": int(size3)},
+        ],
+    }
+
+
+def _resolve_overlay_config(overlay_config: dict | None, artist: str = "", song_title: str = "") -> dict | None:
+    if not overlay_config or not overlay_config.get("enabled"):
+        return None
+    resolved_lines = []
+    for item in overlay_config.get("lines", []):
+        raw_text = str(item.get("text") or "")
+        rendered = raw_text.replace("{artist}", artist.strip()).replace("{song_title}", song_title.strip())
+        if rendered.strip():
+            resolved_lines.append({**item, "text": rendered})
+    if not resolved_lines:
+        return None
+    return {**overlay_config, "lines": resolved_lines}
+
+
 def write_ass(
     captions: list[CaptionLine],
     out_path: Path,
@@ -3536,11 +3592,17 @@ def write_ass(
     y_percent: float = 90,
     anchor: str = "2",
     frame_aspect: float = DEFAULT_FRAME_ASPECT,
+    shadow_blur: float = 0.0,
+    fade_ms: int = 0,
+    fade_gap: float = 1.0,
+    overlay_config: dict | None = None,
+    video_duration: float | None = None,
 ) -> None:
     alignment, x, y = subtitle_placement(position, margin_v, x_percent, y_percent, anchor)
     width = round(ASS_HEIGHT * frame_aspect)
     margin_h = round(width * 90 / 1920)
     placement = rf"{{\pos({width * x / 100:.2f},{ASS_HEIGHT * y / 100:.2f})}}" if position == "Custom" else ""
+    blur_tag = rf"{{\blur{float(shadow_blur):g}}}" if float(shadow_blur) > 0 else ""
     font = subtitle_font_name(font)
     title = " ".join(title.splitlines())
     style_tail = (
@@ -3550,6 +3612,15 @@ def write_ass(
     styles = [f"Style: Default,{font},{font_size},{ass_color(primary_color)}{style_tail}"]
     if any(caption.review_reason for caption in captions):
         styles.append(f"Style: Review,{font},{font_size},{ass_color('#FFD865')}{style_tail}")
+    if overlay_config and overlay_config.get("enabled") and any((item.get("text") or "").strip() for item in overlay_config.get("lines", [])):
+        ov_primary = overlay_config.get("primary_color") or "#FFFFFF"
+        ov_outline_c = overlay_config.get("outline_color") or "#000000"
+        ov_outline = float(overlay_config.get("outline", 2.0))
+        ov_shadow = float(overlay_config.get("shadow", 2.0))
+        styles.append(
+            f"Style: Overlay,{font},48,{ass_color(ov_primary)},&H000000FF,{ass_color(ov_outline_c)},&H88000000,"
+            f"0,0,0,0,100,100,0,0,1,{ov_outline},{ov_shadow},8,{margin_h},{margin_h},20,1"
+        )
     style_rows = "\n".join(styles)
     header = f"""[Script Info]
 Title: {title}
@@ -3566,11 +3637,64 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
+
+    def _fade_tag(index: int, cap: CaptionLine) -> str:
+        if int(fade_ms) <= 0:
+            return ""
+        gap_before = cap.start - captions[index - 1].end if index > 0 else float("inf")
+        gap_after = captions[index + 1].start - cap.end if index + 1 < len(captions) else float("inf")
+        fin = int(fade_ms) if gap_before >= float(fade_gap) else 0
+        fout = int(fade_ms) if gap_after >= float(fade_gap) else 0
+        if fin == 0 and fout == 0:
+            return ""
+        dur_ms = max(0, round((cap.end - cap.start) * 1000))
+        if fin + fout > dur_ms > 0:
+            scale = dur_ms / (fin + fout)
+            fin = round(fin * scale)
+            fout = round(fout * scale)
+        return rf"{{\fad({fin},{fout})}}"
+
     lines = [
         f"Dialogue: 0,{ass_time(c.start)},{ass_time(c.end)},{'Review' if c.review_reason else 'Default'},"
-        f",0,0,0,,{placement}{ass_escape(caption_export_text(c, index))}"
-        for index, c in enumerate(captions, 1)
+        f",0,0,0,,{placement}{blur_tag}{_fade_tag(index, c)}{ass_escape(caption_export_text(c, index + 1))}"
+        for index, c in enumerate(captions)
     ]
+    if overlay_config and overlay_config.get("enabled"):
+        ov_lines = [item for item in overlay_config.get("lines", []) if (item.get("text") or "").strip()]
+        if ov_lines:
+            ov_x = max(0.0, min(100.0, float(overlay_config.get("x_percent", 50.0))))
+            ov_y = max(0.0, min(100.0, float(overlay_config.get("y_percent", 14.0))))
+            ov_gap = float(overlay_config.get("line_gap", 10.0))
+            ov_blur = float(overlay_config.get("shadow_blur", 0.0))
+            ov_blur_tag = rf"{{\blur{ov_blur:g}}}" if ov_blur > 0 else ""
+            ov_fade_ms = max(0, int(overlay_config.get("fade_ms", 0)))
+            ov_dur = float(overlay_config.get("duration_sec", 0.0))
+            if ov_dur > 0:
+                ov_end = ov_dur
+            else:
+                cap_end = max((c.end for c in captions), default=0.0)
+                ov_end = max(float(video_duration or 0.0), cap_end + 10.0, 60.0)
+            ov_fade_tag = ""
+            if ov_fade_ms > 0:
+                max_half = max(0, round(ov_end * 500))
+                f_ms = min(ov_fade_ms, max_half)
+                if f_ms > 0:
+                    ov_fade_tag = rf"{{\fad({f_ms},{f_ms})}}"
+            px = width * ov_x / 100
+            curr_y = ASS_HEIGHT * ov_y / 100
+            for item in ov_lines:
+                fn = subtitle_font_name(item.get("font") or font)
+                fs = max(12, int(item.get("size") or 48))
+                for sub_line in str(item.get("text") or "").splitlines():
+                    if not sub_line.strip():
+                        curr_y += fs * 0.6 + ov_gap
+                        continue
+                    lines.append(
+                        f"Dialogue: 1,0:00:00.00,{ass_time(ov_end)},Overlay,,0,0,0,,"
+                        rf"{{\an8\pos({px:.2f},{curr_y:.2f})\fn{fn}\fs{fs}}}{ov_blur_tag}{ov_fade_tag}"
+                        f"{ass_escape(sub_line)}"
+                    )
+                    curr_y += fs * 1.12 + ov_gap
     out_path.write_text(header + "\n".join(lines) + "\n", encoding="utf-8-sig")
 
 
@@ -5698,6 +5822,10 @@ def create_subtitles(
     position_y: float = 90,
     position_anchor: str = "2",
     pre_roll: float = 0.0,
+    shadow_blur: float = 0.0,
+    fade_ms: int = 0,
+    fade_gap: float = 1.0,
+    overlay_config: dict | None = None,
     *,
     prompt_reference_choice: bool = False,
 ) -> tuple[str | None, str | None, str | None, str, str]:
@@ -5734,6 +5862,10 @@ def create_subtitles(
             position_y,
             position_anchor,
             pre_roll,
+            shadow_blur,
+            fade_ms,
+            fade_gap,
+            overlay_config,
         )
     except ReferenceChoiceRequired as exc:
         if prompt_reference_choice:
@@ -5778,6 +5910,10 @@ def _create_subtitles_impl(
     position_y: float = 90,
     position_anchor: str = "2",
     pre_roll: float = 0.0,
+    shadow_blur: float = 0.0,
+    fade_ms: int = 0,
+    fade_gap: float = 1.0,
+    overlay_config: dict | None = None,
 ) -> tuple[str, str | None, str | None, str, str]:
     video = resolve_uploaded_path(video_file)
     if video is None:
@@ -6020,6 +6156,11 @@ def _create_subtitles_impl(
         y_percent=position_y,
         anchor=position_anchor,
         frame_aspect=subtitle_frame_aspect(video),
+        shadow_blur=float(shadow_blur),
+        fade_ms=int(fade_ms),
+        fade_gap=float(fade_gap),
+        overlay_config=_resolve_overlay_config(overlay_config, artist=artist, song_title=song_title),
+        video_duration=duration,
     )
     write_srt(captions, srt_path)
 
@@ -6134,10 +6275,16 @@ STUDIO_CSS = """
   container-type: inline-size; position: relative;
   background: #20292b; border-radius: 8px; overflow: hidden; margin: 0 auto 8px;
 }
-.subtitle-style-stage span {
+.subtitle-style-stage span.subtitle-lyric-line {
   position: absolute; left: var(--x); top: var(--y); width: max-content; max-width: 90%;
   overflow-wrap: anywhere; transform: translate(var(--shift-x), var(--shift-y)); line-height: 1.2;
 }
+.subtitle-overlay-block {
+  position: absolute; width: max-content; max-width: 92%;
+  transform: translate(-50%, 0); display: flex; flex-direction: column; align-items: center;
+  text-align: center; pointer-events: none;
+}
+.subtitle-overlay-line { line-height: 1.12; white-space: pre-wrap; }
 .subtitle-style-stage[data-custom="true"]::before {
   content: ""; position: absolute; inset: 0; opacity: 0.45; pointer-events: none;
   background:
@@ -6176,11 +6323,42 @@ def studio_launch_options() -> dict:
     return {"css": STUDIO_CSS, "theme": theme}
 
 
+def _preview_text_shadow(shadow: float, shadow_blur: float, units: float) -> str:
+    blur_val = max(0.0, float(shadow_blur))
+    blur = blur_val * units
+    shad = float(shadow) * units
+    shadows = [f"{shad}cqw {shad}cqw {blur}cqw rgba(0,0,0,0.85)"]
+    if blur_val > 0:
+        halo = max(blur * 1.4, shad * 0.9)
+        shadows.append(f"0 0 {halo:.4f}cqw rgba(0,0,0,0.75)")
+        shadows.append(f"0 0 {halo * 1.9:.4f}cqw rgba(0,0,0,0.45)")
+    return ", ".join(shadows)
+
+
 def subtitle_style_preview(
     font: str, size: float, position: str, margin: float, primary: str,
     border: str, outline: float, shadow: float, lyrics: str,
     x_percent: float = 50, y_percent: float = 90, anchor: str = "2",
     frame_aspect: float = DEFAULT_FRAME_ASPECT,
+    shadow_blur: float = 0.0,
+    ov_enabled: bool = False,
+    ov_x: float = 50.0,
+    ov_y: float = 14.0,
+    ov_gap: float = 10.0,
+    ov_primary: str = "#FFFFFF",
+    ov_border: str = "#000000",
+    ov_outline: float = 2.0,
+    ov_shadow: float = 2.0,
+    ov_blur: float = 4.0,
+    ov_text1: str = "",
+    ov_font1: str = "",
+    ov_size1: float = 42,
+    ov_text2: str = "",
+    ov_font2: str = "",
+    ov_size2: float = 84,
+    ov_text3: str = "",
+    ov_font3: str = "",
+    ov_size3: float = 46,
 ) -> str:
     alignment, x, y = subtitle_placement(position, margin, x_percent, y_percent, anchor)
     column, row = (alignment - 1) % 3, (alignment - 1) // 3
@@ -6195,13 +6373,37 @@ def subtitle_style_preview(
         f"font-family:{safe_font},sans-serif;font-size:{float(size) * units}cqw;color:{primary};"
         f"text-align:{align};"
         f"-webkit-text-stroke:{float(outline) * units * 2}cqw {border};paint-order:stroke fill;"
-        f"text-shadow:{float(shadow) * units}cqw {float(shadow) * units}cqw #000;"
+        f"text-shadow:{_preview_text_shadow(shadow, shadow_blur, units)};"
     )
+    overlay_html = ""
+    if ov_enabled:
+        ov_p = ov_primary if re.fullmatch(r"#[0-9a-fA-F]{6}", ov_primary or "") else "#FFFFFF"
+        ov_b = ov_border if re.fullmatch(r"#[0-9a-fA-F]{6}", ov_border or "") else "#000000"
+        ov_shadow_css = _preview_text_shadow(ov_shadow, ov_blur, units)
+        ov_items = []
+        for raw_txt, raw_fn, raw_sz in (
+            (ov_text1, ov_font1, ov_size1),
+            (ov_text2, ov_font2, ov_size2),
+            (ov_text3, ov_font3, ov_size3),
+        ):
+            txt = (raw_txt or "").replace("{song_title}", "꽃밭").replace("{artist}", "이준형")
+            if not txt.strip():
+                continue
+            fn = json.dumps(subtitle_font_name(raw_fn or font), ensure_ascii=False)
+            lstyle = (
+                f"font-family:{fn},sans-serif;font-size:{float(raw_sz) * units}cqw;color:{ov_p};"
+                f"-webkit-text-stroke:{float(ov_outline) * units * 2}cqw {ov_b};paint-order:stroke fill;"
+                f"text-shadow:{ov_shadow_css};"
+            )
+            ov_items.append(f'<div class="subtitle-overlay-line" style="{html.escape(lstyle, quote=True)}">{html.escape(txt)}</div>')
+        if ov_items:
+            ov_style = f"left:{max(0.0, min(100.0, float(ov_x)))}%;top:{max(0.0, min(100.0, float(ov_y)))}%;gap:{float(ov_gap) * units}cqw"
+            overlay_html = f'<div class="subtitle-overlay-block" style="{ov_style}">{"".join(ov_items)}</div>'
     geometry = f"--aspect:{frame_aspect};--x:{x}%;--y:{y}%;--shift-x:{-50 * column}%;--shift-y:{-100 + 50 * row}%"
     custom = "true" if position == "Custom" else "false"
     return (
         f'<div class="subtitle-style-stage" data-custom="{custom}" style="{geometry}" '
-        f'aria-label="자막 스타일 미리보기"><span style="{html.escape(style, quote=True)}">{sample}</span></div>'
+        f'aria-label="자막 스타일 미리보기">{overlay_html}<span class="subtitle-lyric-line" style="{html.escape(style, quote=True)}">{sample}</span></div>'
     )
 
 
@@ -6397,6 +6599,106 @@ def create_subtitles_for_studio(request: gr.Request, *args):
             gr.update(choices=[], value=None, visible=False))
 
 
+def create_subtitles_for_studio_with_overlay(request: gr.Request, *args):
+    base_args = args[:-20]
+    overlay_config = _build_overlay_config(*args[-20:])
+    return create_subtitles_for_studio(request, *base_args, overlay_config)
+
+
+def _batch_select_video(
+    evt: gr.SelectData,
+    rows: list[list[str]] | object,
+    overrides: dict | None,
+    ov_enabled: bool,
+    ov_text1: str,
+    ov_font1: str,
+    ov_size1: float,
+    ov_text2: str,
+    ov_font2: str,
+    ov_size2: float,
+    ov_text3: str,
+    ov_font3: str,
+    ov_size3: float,
+):
+    table = rows.values.tolist() if hasattr(rows, "values") else list(rows or [])
+    idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+    if not isinstance(idx, int) or idx < 0 or idx >= len(table):
+        return (gr.skip(),) * 18
+    row = table[idx]
+    vpath = str(row[0] if len(row) > 0 else "").strip()
+    ov = (overrides or {}).get(vpath, {})
+    custom = bool(ov.get("ov_custom", False))
+    info = f"**선택된 영상 [{idx + 1}]:** `{Path(vpath).name or vpath}`"
+    return (
+        idx,
+        info,
+        str(row[1] if len(row) > 1 else ""),
+        str(row[2] if len(row) > 2 else ""),
+        str(row[3] if len(row) > 3 else "auto") or "auto",
+        str(ov.get("lyrics", "")),
+        custom,
+        gr.update(visible=custom),
+        bool(ov.get("ov_enabled", ov_enabled)),
+        str(ov.get("ov_text1", ov_text1)),
+        ov.get("ov_font1") or ov_font1,
+        float(ov.get("ov_size1", ov_size1)),
+        str(ov.get("ov_text2", ov_text2)),
+        ov.get("ov_font2") or ov_font2,
+        float(ov.get("ov_size2", ov_size2)),
+        str(ov.get("ov_text3", ov_text3)),
+        ov.get("ov_font3") or ov_font3,
+        float(ov.get("ov_size3", ov_size3)),
+    )
+
+
+def _batch_save_override(
+    sel_idx: int,
+    rows: list[list[str]] | object,
+    overrides: dict | None,
+    artist_val: str,
+    title_val: str,
+    lang_val: str,
+    lyrics_val: str,
+    ov_custom: bool,
+    ov_enabled: bool,
+    ov_text1: str,
+    ov_font1: str,
+    ov_size1: float,
+    ov_text2: str,
+    ov_font2: str,
+    ov_size2: float,
+    ov_text3: str,
+    ov_font3: str,
+    ov_size3: float,
+):
+    table = [list(r) for r in (rows.values.tolist() if hasattr(rows, "values") else list(rows or []))]
+    if not isinstance(sel_idx, int) or sel_idx < 0 or sel_idx >= len(table):
+        return gr.skip(), gr.skip(), gr.update(visible=bool(ov_custom))
+    row = table[sel_idx]
+    vpath = str(row[0] if len(row) > 0 else "").strip()
+    while len(row) < 4:
+        row.append("")
+    row[1] = str(artist_val or "").strip()
+    row[2] = str(title_val or "").strip()
+    row[3] = str(lang_val or "auto").strip() or "auto"
+    new_overrides = dict(overrides or {})
+    new_overrides[vpath] = {
+        "lyrics": lyrics_val or "",
+        "ov_custom": bool(ov_custom),
+        "ov_enabled": bool(ov_enabled),
+        "ov_text1": ov_text1 or "",
+        "ov_font1": ov_font1 or "",
+        "ov_size1": int(ov_size1),
+        "ov_text2": ov_text2 or "",
+        "ov_font2": ov_font2 or "",
+        "ov_size2": int(ov_size2),
+        "ov_text3": ov_text3 or "",
+        "ov_font3": ov_font3 or "",
+        "ov_size3": int(ov_size3),
+    }
+    return table, new_overrides, gr.update(visible=bool(ov_custom))
+
+
 def selected_timestamp(captions: list[dict], filter_mode: str, event: gr.SelectData) -> float:
     rows = timeline_rows(captions, filter_mode)
     index = event.index[0] if isinstance(event.index, (list, tuple)) else event.index
@@ -6486,6 +6788,11 @@ def _run_batch_subtitles(
     position_x: float,
     position_y: float,
     position_anchor: str,
+    shadow_blur: float = 0.0,
+    fade_ms: int = 0,
+    fade_gap: float = 1.0,
+    batch_overrides: dict | None = None,
+    *overlay_args,
 ):
     import shutil
 
@@ -6501,6 +6808,7 @@ def _run_batch_subtitles(
 
     dest_dir = Path(output_dir.strip() or (DATA_ROOT / "batch_outputs"))
     dest_dir.mkdir(parents=True, exist_ok=True)
+    common_overlay = _build_overlay_config(*overlay_args) if len(overlay_args) == 20 else None
     logs: list[str] = []
     exported: list[str] = []
     total = len(table)
@@ -6522,15 +6830,29 @@ def _run_batch_subtitles(
                 logs.append(f"[{idx}/{total}] 건너뜀: 아티스트·곡 제목 필요 ({Path(video_path).name})")
                 yield "\n".join(logs), exported
                 continue
+            override = (batch_overrides or {}).get(video_path, {})
+            row_lyrics = str(override.get("lyrics") or "")
+            row_overlay = common_overlay
+            if override.get("ov_custom") and common_overlay is not None:
+                row_overlay = {
+                    **common_overlay,
+                    "enabled": bool(override.get("ov_enabled", True)),
+                    "lines": [
+                        {"text": override.get("ov_text1", ""), "font": override.get("ov_font1", ""), "size": int(override.get("ov_size1", 42))},
+                        {"text": override.get("ov_text2", ""), "font": override.get("ov_font2", ""), "size": int(override.get("ov_size2", 84))},
+                        {"text": override.get("ov_text3", ""), "font": override.get("ov_font3", ""), "size": int(override.get("ov_size3", 46))},
+                    ],
+                }
             logs.append(f"[{idx}/{total}] 진행 중: {artist_val} - {title_val} ({Path(video_path).name})")
             yield "\n".join(logs), exported
             args = (
-                video_path, None, "", artist_val, title_val, "",
+                video_path, None, "", artist_val, title_val, row_lyrics,
                 "Every non-empty line", "All lines", alignment_mode, 0.0, "",
                 True, True, "Piecewise anchors", font, int(font_size), position, int(margin_v),
                 primary_color, outline_color, float(outline), float(shadow), model_size, lang_val,
                 bool(separate_first), burn_video, asr_backend,
                 float(position_x), float(position_y), str(position_anchor), float(pre_roll),
+                float(shadow_blur), int(fade_ms), float(fade_gap), row_overlay,
             )
             try:
                 result = _run_subtitle_worker(args, stopped)
@@ -6660,13 +6982,46 @@ def build_app() -> gr.Blocks:
                             height=132,
                         )
                         batch_table = gr.Dataframe(
-                            label="곡 정보 (아티스트·곡 제목을 입력하세요)",
+                            label="곡 정보 (아티스트·곡 제목 입력 · 행을 클릭해 개별 설정)",
                             headers=["파일 경로", "아티스트", "곡 제목", "언어"],
                             datatype=["str", "str", "str", "str"],
                             interactive=True,
-                            max_height=260,
+                            max_height=210,
                             value=[],
                         )
+                        batch_sel_idx = gr.State(-1)
+                        batch_overrides = gr.State({})
+                        with gr.Accordion("선택한 영상 개별 설정 (목록에서 행 클릭)", open=False):
+                            batch_selected_info = gr.Markdown("위 목록에서 영상을 클릭하면 해당 영상의 개별 설정을 편집할 수 있습니다.")
+                            with gr.Row():
+                                bv_artist = gr.Textbox(label="아티스트", placeholder="아티스트")
+                                bv_title = gr.Textbox(label="곡 제목", placeholder="곡 제목")
+                            with gr.Row():
+                                bv_lang = gr.Dropdown(
+                                    label="보컬 언어",
+                                    choices=[("자동", "auto"), ("한국어", "ko"), ("영어", "en"), ("일본어", "ja")],
+                                    value="auto",
+                                )
+                                bv_ov_custom = gr.Checkbox(label="이 영상만 고정 글자 개별 설정", value=False)
+                            bv_lyrics = gr.Textbox(
+                                label="개별 가사 / LRC (비워두면 자동 조회)",
+                                lines=2,
+                                placeholder="이 영상에만 적용할 가사나 LRC가 있으면 입력하세요.",
+                            )
+                            with gr.Column(visible=False) as bv_ov_box:
+                                bv_ov_enabled = gr.Checkbox(label="이 영상 고정 글자 표시", value=True)
+                                bv_ov_text1 = gr.Textbox(label="1줄 내용 (공연명/부제)", value="안단테 가을공연 [별의 낙서장]")
+                                with gr.Row():
+                                    bv_ov_font1 = gr.Dropdown(label="1줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
+                                    bv_ov_size1 = gr.Slider(label="1줄 크기", minimum=18, maximum=140, value=42, step=1)
+                                bv_ov_text2 = gr.Textbox(label="2줄 내용 (곡 제목 등)", value="{song_title}")
+                                with gr.Row():
+                                    bv_ov_font2 = gr.Dropdown(label="2줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
+                                    bv_ov_size2 = gr.Slider(label="2줄 크기", minimum=18, maximum=140, value=84, step=1)
+                                bv_ov_text3 = gr.Textbox(label="3줄 내용 (아티스트 등)", value="{artist}")
+                                with gr.Row():
+                                    bv_ov_font3 = gr.Dropdown(label="3줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
+                                    bv_ov_size3 = gr.Slider(label="3줄 크기", minimum=18, maximum=140, value=46, step=1)
                         with gr.Row(elem_classes="studio-actions"):
                             batch_burn = gr.Checkbox(label="MP4 굽기", value=True, min_width=115, container=False)
                             batch_start = gr.Button("일괄 시작", variant="primary", elem_id="studio-generate")
@@ -6680,43 +7035,78 @@ def build_app() -> gr.Blocks:
                 with gr.Row(elem_classes="studio-layout"):
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
                         gr.Markdown("## 공통 자막 스타일 (단일·일괄 공통)", elem_classes="studio-heading")
-                        font = gr.Dropdown(
-                            label="설치된 글꼴", value=default_font, allow_custom_value=True,
-                            choices=list(font_choices), elem_id="studio-font",
-                        )
-                        with gr.Row():
-                            font_size = gr.Slider(label="글자 크기", minimum=24, maximum=96, value=48, step=1)
-                            margin_v = gr.Slider(label="세로 여백", minimum=0, maximum=270, value=70, step=1)
-                        position = gr.Dropdown(
-                            label="자막 위치",
-                            choices=[("하단 중앙", "Bottom center"), ("화면 중앙", "Middle center"),
-                                     ("상단 중앙", "Top center"), ("직접 배치", "Custom")],
-                            value="Bottom center", elem_id="studio-position",
-                        )
-                        with gr.Column(visible=False) as custom_position:
-                            with gr.Row():
-                                position_x = gr.Slider(label="가로 위치 (%)", minimum=0, maximum=100,
-                                                       value=50, step=0.1, min_width=125, elem_id="studio-position-x")
-                                position_y = gr.Slider(label="세로 위치 (%)", minimum=0, maximum=100,
-                                                       value=90, step=0.1, min_width=125, elem_id="studio-position-y")
-                            position_anchor = gr.Dropdown(
-                                label="자막 기준점",
-                                choices=[("좌상단", "7"), ("상단 중앙", "8"), ("우상단", "9"),
-                                         ("좌측 중앙", "4"), ("정중앙", "5"), ("우측 중앙", "6"),
-                                         ("좌하단", "1"), ("하단 중앙", "2"), ("우하단", "3")],
-                                value="2", elem_id="studio-position-anchor",
-                            )
-                        with gr.Row():
-                            primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=120)
-                            outline_color = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=120)
-                        with gr.Row():
-                            outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.5, step=0.5, min_width=140)
-                            shadow = gr.Slider(label="그림자", minimum=0, maximum=6, value=1, step=0.5, min_width=140)
+                        with gr.Tabs(elem_classes="studio-tabs"):
+                            with gr.Tab("가사 자막"):
+                                font = gr.Dropdown(
+                                    label="설치된 글꼴", value=default_font, allow_custom_value=True,
+                                    choices=list(font_choices), elem_id="studio-font",
+                                )
+                                with gr.Row():
+                                    font_size = gr.Slider(label="글자 크기", minimum=24, maximum=96, value=48, step=1)
+                                    margin_v = gr.Slider(label="세로 여백", minimum=0, maximum=270, value=70, step=1)
+                                position = gr.Dropdown(
+                                    label="자막 위치",
+                                    choices=[("하단 중앙", "Bottom center"), ("화면 중앙", "Middle center"),
+                                             ("상단 중앙", "Top center"), ("직접 배치", "Custom")],
+                                    value="Bottom center", elem_id="studio-position",
+                                )
+                                with gr.Column(visible=False) as custom_position:
+                                    with gr.Row():
+                                        position_x = gr.Slider(label="가로 위치 (%)", minimum=0, maximum=100,
+                                                               value=50, step=0.1, min_width=125, elem_id="studio-position-x")
+                                        position_y = gr.Slider(label="세로 위치 (%)", minimum=0, maximum=100,
+                                                               value=90, step=0.1, min_width=125, elem_id="studio-position-y")
+                                    position_anchor = gr.Dropdown(
+                                        label="자막 기준점",
+                                        choices=[("좌상단", "7"), ("상단 중앙", "8"), ("우상단", "9"),
+                                                 ("좌측 중앙", "4"), ("정중앙", "5"), ("우측 중앙", "6"),
+                                                 ("좌하단", "1"), ("하단 중앙", "2"), ("우하단", "3")],
+                                        value="2", elem_id="studio-position-anchor",
+                                    )
+                                with gr.Row():
+                                    primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=120)
+                                    outline_color = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=120)
+                                with gr.Row():
+                                    outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.5, step=0.5, min_width=140)
+                                    shadow = gr.Slider(label="그림자 크기", minimum=0, maximum=16, value=2, step=0.5, min_width=140)
+                                with gr.Row():
+                                    shadow_blur = gr.Slider(label="그림자 번짐", minimum=0, maximum=15, value=4.0, step=0.5, min_width=140)
+                                    fade_ms = gr.Slider(label="페이드 시간 (ms)", minimum=0, maximum=1000, value=350, step=50, min_width=140)
+                                fade_gap = gr.Slider(label="페이드 적용 간격 (초)", minimum=0.5, maximum=3.0, value=1.0, step=0.1)
+                            with gr.Tab("고정 글자 (타이틀)"):
+                                ov_enabled = gr.Checkbox(label="고정 글자(타이틀) 오버레이 사용 ({artist}, {song_title} 자동 치환)", value=False)
+                                ov_text1 = gr.Textbox(label="1줄 내용", value="안단테 가을공연 [별의 낙서장]", placeholder="비워두면 1줄 생략")
+                                with gr.Row():
+                                    ov_font1 = gr.Dropdown(label="1줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
+                                    ov_size1 = gr.Slider(label="1줄 크기", minimum=18, maximum=140, value=42, step=1)
+                                ov_text2 = gr.Textbox(label="2줄 내용", value="{song_title}", placeholder="{song_title} 또는 직접 입력")
+                                with gr.Row():
+                                    ov_font2 = gr.Dropdown(label="2줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
+                                    ov_size2 = gr.Slider(label="2줄 크기", minimum=18, maximum=140, value=84, step=1)
+                                ov_text3 = gr.Textbox(label="3줄 내용", value="{artist}", placeholder="{artist} 또는 직접 입력")
+                                with gr.Row():
+                                    ov_font3 = gr.Dropdown(label="3줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
+                                    ov_size3 = gr.Slider(label="3줄 크기", minimum=18, maximum=140, value=46, step=1)
+                                with gr.Row():
+                                    ov_x = gr.Slider(label="가로 위치 (%)", minimum=0, maximum=100, value=50, step=0.5)
+                                    ov_y = gr.Slider(label="세로 위치 (%)", minimum=0, maximum=100, value=14, step=0.5)
+                                with gr.Row():
+                                    ov_primary = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=120)
+                                    ov_border = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=120)
+                                with gr.Row():
+                                    ov_outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.0, step=0.5)
+                                    ov_shadow = gr.Slider(label="그림자 크기", minimum=0, maximum=16, value=2.0, step=0.5)
+                                with gr.Row():
+                                    ov_blur = gr.Slider(label="그림자 번짐", minimum=0, maximum=15, value=4.0, step=0.5)
+                                    ov_gap = gr.Slider(label="줄 간격", minimum=0, maximum=40, value=10, step=1)
+                                with gr.Row():
+                                    ov_duration = gr.Slider(label="표시 시간 (초, 0=영상 전체)", minimum=0, maximum=60, value=0, step=1)
+                                    ov_fade_ms = gr.Slider(label="페이드 시간 (ms)", minimum=0, maximum=1500, value=400, step=50)
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
                         gr.Markdown("## 스타일 미리보기", elem_classes="studio-heading")
                         style_preview = gr.HTML(
                             subtitle_style_preview(default_font, 48, "Bottom center", 70,
-                                                   "#FFFFFF", "#000000", 2.5, 1, ""),
+                                                   "#FFFFFF", "#000000", 2.5, 2, "", shadow_blur=4.0),
                             elem_id="studio-style-preview",
                         )
 
@@ -6774,14 +7164,20 @@ def build_app() -> gr.Blocks:
                 inputs=[artist, song_title, reference_youtube_url],
                 outputs=[artist, song_title, lookup_status],
             )
+            overlay_cfg_inputs = [
+                ov_enabled, ov_x, ov_y, ov_gap, ov_primary, ov_border, ov_outline, ov_shadow, ov_blur,
+                ov_duration, ov_fade_ms, ov_text1, ov_font1, ov_size1, ov_text2, ov_font2, ov_size2,
+                ov_text3, ov_font3, ov_size3,
+            ]
             create.click(
-                create_subtitles_for_studio,
+                create_subtitles_for_studio_with_overlay,
                 inputs=[
                     video, reference_file, reference_youtube_url, artist, song_title, lyrics, lyric_grouping,
                     sync_source, alignment_mode, global_offset, timing_anchors, use_lrclib, auto_fit_vocal_span,
                     auto_fit_mode, font, font_size, position, margin_v, primary_color, outline_color, outline,
                     shadow, model_size, language, separate_first, burn_video, asr_backend,
-                    position_x, position_y, position_anchor, pre_roll,
+                    position_x, position_y, position_anchor, pre_roll, shadow_blur, fade_ms, fade_gap,
+                    *overlay_cfg_inputs,
                 ],
                 outputs=[ass_file, srt_file, mp4_file, preview, status, captions, filter_mode, timeline,
                          original_lrc_file, review_csv_file, reference_choice],
@@ -6799,7 +7195,9 @@ def build_app() -> gr.Blocks:
             )
             style_inputs = [
                 font, font_size, position, margin_v, primary_color, outline_color, outline, shadow, lyrics,
-                position_x, position_y, position_anchor, frame_aspect,
+                position_x, position_y, position_anchor, frame_aspect, shadow_blur,
+                ov_enabled, ov_x, ov_y, ov_gap, ov_primary, ov_border, ov_outline, ov_shadow, ov_blur,
+                ov_text1, ov_font1, ov_size1, ov_text2, ov_font2, ov_size2, ov_text3, ov_font3, ov_size3,
             ]
             gr.on(
                 triggers=[component.change for component in style_inputs],
@@ -6826,13 +7224,44 @@ def build_app() -> gr.Blocks:
                 outputs=[batch_table],
                 queue=False,
             )
+            bv_editor_outputs = [
+                batch_sel_idx, batch_selected_info, bv_artist, bv_title, bv_lang, bv_lyrics,
+                bv_ov_custom, bv_ov_box, bv_ov_enabled,
+                bv_ov_text1, bv_ov_font1, bv_ov_size1,
+                bv_ov_text2, bv_ov_font2, bv_ov_size2,
+                bv_ov_text3, bv_ov_font3, bv_ov_size3,
+            ]
+            batch_table.select(
+                _batch_select_video,
+                inputs=[
+                    batch_table, batch_overrides, ov_enabled,
+                    ov_text1, ov_font1, ov_size1, ov_text2, ov_font2, ov_size2, ov_text3, ov_font3, ov_size3,
+                ],
+                outputs=bv_editor_outputs,
+                queue=False,
+            )
+            bv_override_inputs = [
+                bv_artist, bv_title, bv_lang, bv_lyrics, bv_ov_custom, bv_ov_enabled,
+                bv_ov_text1, bv_ov_font1, bv_ov_size1,
+                bv_ov_text2, bv_ov_font2, bv_ov_size2,
+                bv_ov_text3, bv_ov_font3, bv_ov_size3,
+            ]
+            gr.on(
+                triggers=[component.input for component in bv_override_inputs],
+                fn=_batch_save_override,
+                inputs=[batch_sel_idx, batch_table, batch_overrides, *bv_override_inputs],
+                outputs=[batch_table, batch_overrides, bv_ov_box],
+                queue=False,
+                show_progress="hidden",
+            )
             batch_start.click(
                 _run_batch_subtitles,
                 inputs=[
                     batch_table, alignment_mode, separate_first, model_size, asr_backend,
                     batch_burn, pre_roll, batch_out_dir,
                     font, font_size, position, margin_v, primary_color, outline_color, outline, shadow,
-                    position_x, position_y, position_anchor,
+                    position_x, position_y, position_anchor, shadow_blur, fade_ms, fade_gap,
+                    batch_overrides, *overlay_cfg_inputs,
                 ],
                 outputs=[batch_status, batch_outputs],
             )
