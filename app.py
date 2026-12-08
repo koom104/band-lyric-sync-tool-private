@@ -3541,6 +3541,8 @@ def _build_overlay_config(
     text3: str,
     font3: str,
     size3: float,
+    shadow_style: str = "Drop shadow",
+    shadow_color: str = "#000000",
 ) -> dict:
     return {
         "enabled": bool(enabled),
@@ -3552,6 +3554,8 @@ def _build_overlay_config(
         "outline": float(outline),
         "shadow": float(shadow),
         "shadow_blur": float(shadow_blur),
+        "shadow_style": shadow_style or "Drop shadow",
+        "shadow_color": shadow_color or "#000000",
         "duration_sec": float(duration_sec),
         "fade_ms": int(fade_ms),
         "lines": [
@@ -3576,6 +3580,59 @@ def _resolve_overlay_config(overlay_config: dict | None, artist: str = "", song_
     return {**overlay_config, "lines": resolved_lines}
 
 
+SHADOW_STYLE_CHOICES = [
+    ("기본 그림자", "Drop shadow"),
+    ("부드러운 번짐 (후광)", "Soft halo"),
+    ("입체 3D 그림자", "Hard 3D"),
+    ("네온 글로우", "Neon glow"),
+    ("대각선 롱 섀도우", "Long diagonal"),
+    ("반투명 배경 박스", "Backdrop box"),
+]
+
+
+def _hex_rgb(color: str, fallback: str = "#000000") -> tuple[int, int, int]:
+    cleaned = color if re.fullmatch(r"#[0-9a-fA-F]{6}", color or "") else fallback
+    return int(cleaned[1:3], 16), int(cleaned[3:5], 16), int(cleaned[5:7], 16)
+
+
+def _ass_color_alpha(color: str, alpha: int = 0) -> str:
+    r, g, b = _hex_rgb(color)
+    return f"&H{alpha:02X}{b:02X}{g:02X}{r:02X}"
+
+
+def _ass_shadow_spec(
+    shadow_style: str,
+    outline: float,
+    shadow: float,
+    shadow_blur: float,
+    outline_color: str,
+    shadow_color: str,
+) -> tuple[str, str, int, float, float, str]:
+    style_key = shadow_style or "Drop shadow"
+    blur_v = max(0.0, float(shadow_blur))
+    shad_v = max(0.0, float(shadow))
+    out_v = max(0.0, float(outline))
+    if style_key == "Soft halo":
+        halo_out = max(out_v, max(1.5, shad_v * 0.5))
+        halo_blur = max(4.0, blur_v, shad_v * 0.8)
+        return _ass_color_alpha(shadow_color, 0x40), _ass_color_alpha(shadow_color, 0x88), 1, halo_out, 0.0, rf"{{\blur{halo_blur:g}}}"
+    if style_key == "Hard 3D":
+        return ass_color(outline_color), _ass_color_alpha(shadow_color, 0x15), 1, out_v, max(2.0, shad_v), r"{\blur0}"
+    if style_key == "Neon glow":
+        neon_out = max(out_v, 1.5)
+        neon_blur = max(6.0, blur_v * 1.5, shad_v * 1.2)
+        return _ass_color_alpha(shadow_color, 0x25), _ass_color_alpha(shadow_color, 0x00), 1, neon_out, 0.0, rf"{{\blur{neon_blur:g}}}"
+    if style_key == "Long diagonal":
+        diag = max(2.0, shad_v)
+        b_tag = rf"\blur{blur_v * 0.4:g}" if blur_v > 0 else ""
+        return ass_color(outline_color), _ass_color_alpha(shadow_color, 0x55), 1, out_v, diag, rf"{{\xshad{diag * 1.6:g}\yshad{diag * 1.2:g}{b_tag}}}"
+    if style_key == "Backdrop box":
+        box_c = _ass_color_alpha(shadow_color, 0x66)
+        return box_c, box_c, 3, max(4.0, out_v * 2.5), 0.0, ""
+    blur_tag = rf"{{\blur{blur_v:g}}}" if blur_v > 0 else ""
+    return ass_color(outline_color), _ass_color_alpha(shadow_color, 0x88), 1, out_v, shad_v, blur_tag
+
+
 def write_ass(
     captions: list[CaptionLine],
     out_path: Path,
@@ -3597,29 +3654,40 @@ def write_ass(
     fade_gap: float = 1.0,
     overlay_config: dict | None = None,
     video_duration: float | None = None,
+    shadow_style: str = "Drop shadow",
+    shadow_color: str = "#000000",
 ) -> None:
     alignment, x, y = subtitle_placement(position, margin_v, x_percent, y_percent, anchor)
     width = round(ASS_HEIGHT * frame_aspect)
     margin_h = round(width * 90 / 1920)
     placement = rf"{{\pos({width * x / 100:.2f},{ASS_HEIGHT * y / 100:.2f})}}" if position == "Custom" else ""
-    blur_tag = rf"{{\blur{float(shadow_blur):g}}}" if float(shadow_blur) > 0 else ""
+    out_c, back_c, b_style, eff_out, eff_shad, blur_tag = _ass_shadow_spec(
+        shadow_style, outline, shadow, shadow_blur, outline_color, shadow_color,
+    )
     font = subtitle_font_name(font)
     title = " ".join(title.splitlines())
     style_tail = (
-        f",&H000000FF,{ass_color(outline_color)},&H88000000,0,0,0,0,100,100,0,0,1,"
-        f"{outline},{shadow},{alignment},{margin_h},{margin_h},{margin_v},1"
+        f",&H000000FF,{out_c},{back_c},0,0,0,0,100,100,0,0,{b_style},"
+        f"{eff_out},{eff_shad},{alignment},{margin_h},{margin_h},{margin_v},1"
     )
     styles = [f"Style: Default,{font},{font_size},{ass_color(primary_color)}{style_tail}"]
     if any(caption.review_reason for caption in captions):
         styles.append(f"Style: Review,{font},{font_size},{ass_color('#FFD865')}{style_tail}")
+    ov_inline_tag = ""
     if overlay_config and overlay_config.get("enabled") and any((item.get("text") or "").strip() for item in overlay_config.get("lines", [])):
         ov_primary = overlay_config.get("primary_color") or "#FFFFFF"
         ov_outline_c = overlay_config.get("outline_color") or "#000000"
         ov_outline = float(overlay_config.get("outline", 2.0))
         ov_shadow = float(overlay_config.get("shadow", 2.0))
+        ov_blur_v = float(overlay_config.get("shadow_blur", 0.0))
+        ov_out_c, ov_back_c, ov_bs, ov_eff_o, ov_eff_s, ov_inline_tag = _ass_shadow_spec(
+            overlay_config.get("shadow_style", "Drop shadow"),
+            ov_outline, ov_shadow, ov_blur_v, ov_outline_c,
+            overlay_config.get("shadow_color", "#000000"),
+        )
         styles.append(
-            f"Style: Overlay,{font},48,{ass_color(ov_primary)},&H000000FF,{ass_color(ov_outline_c)},&H88000000,"
-            f"0,0,0,0,100,100,0,0,1,{ov_outline},{ov_shadow},8,{margin_h},{margin_h},20,1"
+            f"Style: Overlay,{font},48,{ass_color(ov_primary)},&H000000FF,{ov_out_c},{ov_back_c},"
+            f"0,0,0,0,100,100,0,0,{ov_bs},{ov_eff_o},{ov_eff_s},8,{margin_h},{margin_h},20,1"
         )
     style_rows = "\n".join(styles)
     header = f"""[Script Info]
@@ -3665,8 +3733,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             ov_x = max(0.0, min(100.0, float(overlay_config.get("x_percent", 50.0))))
             ov_y = max(0.0, min(100.0, float(overlay_config.get("y_percent", 14.0))))
             ov_gap = float(overlay_config.get("line_gap", 10.0))
-            ov_blur = float(overlay_config.get("shadow_blur", 0.0))
-            ov_blur_tag = rf"{{\blur{ov_blur:g}}}" if ov_blur > 0 else ""
+            ov_blur_tag = ov_inline_tag
             ov_fade_ms = max(0, int(overlay_config.get("fade_ms", 0)))
             ov_dur = float(overlay_config.get("duration_sec", 0.0))
             if ov_dur > 0:
@@ -5826,6 +5893,8 @@ def create_subtitles(
     fade_ms: int = 0,
     fade_gap: float = 1.0,
     overlay_config: dict | None = None,
+    shadow_style: str = "Drop shadow",
+    shadow_color: str = "#000000",
     *,
     prompt_reference_choice: bool = False,
 ) -> tuple[str | None, str | None, str | None, str, str]:
@@ -5866,6 +5935,8 @@ def create_subtitles(
             fade_ms,
             fade_gap,
             overlay_config,
+            shadow_style,
+            shadow_color,
         )
     except ReferenceChoiceRequired as exc:
         if prompt_reference_choice:
@@ -5914,6 +5985,8 @@ def _create_subtitles_impl(
     fade_ms: int = 0,
     fade_gap: float = 1.0,
     overlay_config: dict | None = None,
+    shadow_style: str = "Drop shadow",
+    shadow_color: str = "#000000",
 ) -> tuple[str, str | None, str | None, str, str]:
     video = resolve_uploaded_path(video_file)
     if video is None:
@@ -6161,6 +6234,8 @@ def _create_subtitles_impl(
         fade_gap=float(fade_gap),
         overlay_config=_resolve_overlay_config(overlay_config, artist=artist, song_title=song_title),
         video_duration=duration,
+        shadow_style=shadow_style,
+        shadow_color=shadow_color,
     )
     write_srt(captions, srt_path)
 
@@ -6323,16 +6398,63 @@ def studio_launch_options() -> dict:
     return {"css": STUDIO_CSS, "theme": theme}
 
 
-def _preview_text_shadow(shadow: float, shadow_blur: float, units: float) -> str:
+def _preview_shadow_css(
+    shadow_style: str,
+    outline: float,
+    shadow: float,
+    shadow_blur: float,
+    border: str,
+    shadow_color: str,
+    units: float,
+) -> str:
+    r, g, b = _hex_rgb(shadow_color)
     blur_val = max(0.0, float(shadow_blur))
     blur = blur_val * units
-    shad = float(shadow) * units
-    shadows = [f"{shad}cqw {shad}cqw {blur}cqw rgba(0,0,0,0.85)"]
+    shad_val = max(0.0, float(shadow))
+    shad = shad_val * units
+    style_key = shadow_style or "Drop shadow"
+    stroke = f"-webkit-text-stroke:{float(outline) * units * 2}cqw {border};paint-order:stroke fill;"
+
+    if style_key == "Backdrop box":
+        pad_y = max(0.4, float(outline) * 0.6) * units
+        pad_x = max(1.0, float(outline) * 1.4) * units
+        return (
+            f"background:rgba({r},{g},{b},0.62);padding:{pad_y:.4f}cqw {pad_x:.4f}cqw;"
+            f"border-radius:0.55cqw;text-shadow:none;"
+        )
+    if style_key == "Soft halo":
+        halo = max(4.0 * units, blur * 1.2, shad * 0.8)
+        shadows = [
+            f"0 0 {halo * 0.7:.4f}cqw rgba({r},{g},{b},0.9)",
+            f"0 0 {halo * 1.4:.4f}cqw rgba({r},{g},{b},0.65)",
+            f"0 0 {halo * 2.2:.4f}cqw rgba({r},{g},{b},0.35)",
+        ]
+        return f"{stroke}text-shadow:{', '.join(shadows)};"
+    if style_key == "Hard 3D":
+        depth = max(2, round(shad_val))
+        shadows = [f"{i * units:.4f}cqw {i * units:.4f}cqw 0 rgba({r},{g},{b},0.95)" for i in range(1, min(depth, 10) + 1)]
+        return f"{stroke}text-shadow:{', '.join(shadows)};"
+    if style_key == "Neon glow":
+        glow = max(6.0 * units, blur * 1.5, shad * 1.2)
+        shadows = [
+            f"0 0 {glow * 0.6:.4f}cqw rgba({r},{g},{b},0.95)",
+            f"0 0 {glow * 1.4:.4f}cqw rgba({r},{g},{b},0.78)",
+            f"0 0 {glow * 2.5:.4f}cqw rgba({r},{g},{b},0.48)",
+        ]
+        return f"{stroke}text-shadow:{', '.join(shadows)};"
+    if style_key == "Long diagonal":
+        steps = max(3, min(14, round(max(2.0, shad_val) * 1.3)))
+        shadows = [
+            f"{i * units * 1.15:.4f}cqw {i * units * 0.9:.4f}cqw {blur * 0.25:.4f}cqw rgba({r},{g},{b},0.72)"
+            for i in range(1, steps + 1)
+        ]
+        return f"{stroke}text-shadow:{', '.join(shadows)};"
+
+    shadows = [f"{shad:.4f}cqw {shad:.4f}cqw {blur:.4f}cqw rgba({r},{g},{b},0.85)"]
     if blur_val > 0:
         halo = max(blur * 1.4, shad * 0.9)
-        shadows.append(f"0 0 {halo:.4f}cqw rgba(0,0,0,0.75)")
-        shadows.append(f"0 0 {halo * 1.9:.4f}cqw rgba(0,0,0,0.45)")
-    return ", ".join(shadows)
+        shadows.append(f"0 0 {halo:.4f}cqw rgba({r},{g},{b},0.55)")
+    return f"{stroke}text-shadow:{', '.join(shadows)};"
 
 
 def subtitle_style_preview(
@@ -6359,6 +6481,10 @@ def subtitle_style_preview(
     ov_text3: str = "",
     ov_font3: str = "",
     ov_size3: float = 46,
+    shadow_style: str = "Drop shadow",
+    shadow_color: str = "#000000",
+    ov_shadow_style: str = "Drop shadow",
+    ov_shadow_color: str = "#000000",
 ) -> str:
     alignment, x, y = subtitle_placement(position, margin, x_percent, y_percent, anchor)
     column, row = (alignment - 1) % 3, (alignment - 1) // 3
@@ -6372,14 +6498,13 @@ def subtitle_style_preview(
     style = (
         f"font-family:{safe_font},sans-serif;font-size:{float(size) * units}cqw;color:{primary};"
         f"text-align:{align};"
-        f"-webkit-text-stroke:{float(outline) * units * 2}cqw {border};paint-order:stroke fill;"
-        f"text-shadow:{_preview_text_shadow(shadow, shadow_blur, units)};"
+        f"{_preview_shadow_css(shadow_style, outline, shadow, shadow_blur, border, shadow_color, units)}"
     )
     overlay_html = ""
     if ov_enabled:
         ov_p = ov_primary if re.fullmatch(r"#[0-9a-fA-F]{6}", ov_primary or "") else "#FFFFFF"
         ov_b = ov_border if re.fullmatch(r"#[0-9a-fA-F]{6}", ov_border or "") else "#000000"
-        ov_shadow_css = _preview_text_shadow(ov_shadow, ov_blur, units)
+        ov_shadow_css = _preview_shadow_css(ov_shadow_style, ov_outline, ov_shadow, ov_blur, ov_b, ov_shadow_color, units)
         ov_items = []
         for raw_txt, raw_fn, raw_sz in (
             (ov_text1, ov_font1, ov_size1),
@@ -6392,8 +6517,7 @@ def subtitle_style_preview(
             fn = json.dumps(subtitle_font_name(raw_fn or font), ensure_ascii=False)
             lstyle = (
                 f"font-family:{fn},sans-serif;font-size:{float(raw_sz) * units}cqw;color:{ov_p};"
-                f"-webkit-text-stroke:{float(ov_outline) * units * 2}cqw {ov_b};paint-order:stroke fill;"
-                f"text-shadow:{ov_shadow_css};"
+                f"{ov_shadow_css}"
             )
             ov_items.append(f'<div class="subtitle-overlay-line" style="{html.escape(lstyle, quote=True)}">{html.escape(txt)}</div>')
         if ov_items:
@@ -6600,9 +6724,10 @@ def create_subtitles_for_studio(request: gr.Request, *args):
 
 
 def create_subtitles_for_studio_with_overlay(request: gr.Request, *args):
-    base_args = args[:-20]
-    overlay_config = _build_overlay_config(*args[-20:])
-    return create_subtitles_for_studio(request, *base_args, overlay_config)
+    # args layout: 34 base lyric args + shadow_style + shadow_color + 22 overlay args
+    overlay_config = _build_overlay_config(*args[-22:])
+    base = (*args[:34], overlay_config, args[34], args[35])
+    return create_subtitles_for_studio(request, *base)
 
 
 def _batch_select_video(
@@ -6791,6 +6916,8 @@ def _run_batch_subtitles(
     shadow_blur: float = 0.0,
     fade_ms: int = 0,
     fade_gap: float = 1.0,
+    shadow_style: str = "Drop shadow",
+    shadow_color: str = "#000000",
     batch_overrides: dict | None = None,
     *overlay_args,
 ):
@@ -6808,7 +6935,7 @@ def _run_batch_subtitles(
 
     dest_dir = Path(output_dir.strip() or (DATA_ROOT / "batch_outputs"))
     dest_dir.mkdir(parents=True, exist_ok=True)
-    common_overlay = _build_overlay_config(*overlay_args) if len(overlay_args) == 20 else None
+    common_overlay = _build_overlay_config(*overlay_args) if len(overlay_args) in (20, 22) else None
     logs: list[str] = []
     exported: list[str] = []
     total = len(table)
@@ -6852,7 +6979,7 @@ def _run_batch_subtitles(
                 primary_color, outline_color, float(outline), float(shadow), model_size, lang_val,
                 bool(separate_first), burn_video, asr_backend,
                 float(position_x), float(position_y), str(position_anchor), float(pre_roll),
-                float(shadow_blur), int(fade_ms), float(fade_gap), row_overlay,
+                float(shadow_blur), int(fade_ms), float(fade_gap), row_overlay, shadow_style, shadow_color,
             )
             try:
                 result = _run_subtitle_worker(args, stopped)
@@ -7067,6 +7194,13 @@ def build_app() -> gr.Blocks:
                                     primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=120)
                                     outline_color = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=120)
                                 with gr.Row():
+                                    shadow_style = gr.Dropdown(
+                                        label="그림자 스타일",
+                                        choices=SHADOW_STYLE_CHOICES,
+                                        value="Drop shadow",
+                                    )
+                                    shadow_color = gr.ColorPicker(label="그림자 색상", value="#000000", min_width=120)
+                                with gr.Row():
                                     outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.5, step=0.5, min_width=140)
                                     shadow = gr.Slider(label="그림자 크기", minimum=0, maximum=16, value=2, step=0.5, min_width=140)
                                 with gr.Row():
@@ -7093,6 +7227,13 @@ def build_app() -> gr.Blocks:
                                 with gr.Row():
                                     ov_primary = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=120)
                                     ov_border = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=120)
+                                with gr.Row():
+                                    ov_shadow_style = gr.Dropdown(
+                                        label="그림자 스타일",
+                                        choices=SHADOW_STYLE_CHOICES,
+                                        value="Drop shadow",
+                                    )
+                                    ov_shadow_color = gr.ColorPicker(label="그림자 색상", value="#000000", min_width=120)
                                 with gr.Row():
                                     ov_outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.0, step=0.5)
                                     ov_shadow = gr.Slider(label="그림자 크기", minimum=0, maximum=16, value=2.0, step=0.5)
@@ -7167,7 +7308,7 @@ def build_app() -> gr.Blocks:
             overlay_cfg_inputs = [
                 ov_enabled, ov_x, ov_y, ov_gap, ov_primary, ov_border, ov_outline, ov_shadow, ov_blur,
                 ov_duration, ov_fade_ms, ov_text1, ov_font1, ov_size1, ov_text2, ov_font2, ov_size2,
-                ov_text3, ov_font3, ov_size3,
+                ov_text3, ov_font3, ov_size3, ov_shadow_style, ov_shadow_color,
             ]
             create.click(
                 create_subtitles_for_studio_with_overlay,
@@ -7177,7 +7318,7 @@ def build_app() -> gr.Blocks:
                     auto_fit_mode, font, font_size, position, margin_v, primary_color, outline_color, outline,
                     shadow, model_size, language, separate_first, burn_video, asr_backend,
                     position_x, position_y, position_anchor, pre_roll, shadow_blur, fade_ms, fade_gap,
-                    *overlay_cfg_inputs,
+                    shadow_style, shadow_color, *overlay_cfg_inputs,
                 ],
                 outputs=[ass_file, srt_file, mp4_file, preview, status, captions, filter_mode, timeline,
                          original_lrc_file, review_csv_file, reference_choice],
@@ -7198,6 +7339,7 @@ def build_app() -> gr.Blocks:
                 position_x, position_y, position_anchor, frame_aspect, shadow_blur,
                 ov_enabled, ov_x, ov_y, ov_gap, ov_primary, ov_border, ov_outline, ov_shadow, ov_blur,
                 ov_text1, ov_font1, ov_size1, ov_text2, ov_font2, ov_size2, ov_text3, ov_font3, ov_size3,
+                shadow_style, shadow_color, ov_shadow_style, ov_shadow_color,
             ]
             gr.on(
                 triggers=[component.change for component in style_inputs],
@@ -7261,7 +7403,7 @@ def build_app() -> gr.Blocks:
                     batch_burn, pre_roll, batch_out_dir,
                     font, font_size, position, margin_v, primary_color, outline_color, outline, shadow,
                     position_x, position_y, position_anchor, shadow_blur, fade_ms, fade_gap,
-                    batch_overrides, *overlay_cfg_inputs,
+                    shadow_style, shadow_color, batch_overrides, *overlay_cfg_inputs,
                 ],
                 outputs=[batch_status, batch_outputs],
             )

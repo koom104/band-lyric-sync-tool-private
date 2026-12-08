@@ -1536,7 +1536,7 @@ class AlignmentTests(unittest.TestCase):
             ov_text1="안단테", ov_font1="Malgun Gothic", ov_size1=40,
             ov_text2="{song_title}", ov_font2="Batang", ov_size2=80,
         )
-        self.assertIn("rgba(0,0,0,0.45)", html_out)
+        self.assertIn("rgba(0,0,0,0.55)", html_out)
         self.assertIn("subtitle-overlay-block", html_out)
         self.assertIn("Batang", html_out)
 
@@ -1550,6 +1550,29 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual(overrides["C:/v/a.mp4"]["lyrics"], "커스텀 가사")
         self.assertTrue(overrides["C:/v/a.mp4"]["ov_custom"])
         self.assertTrue(box_upd["visible"])
+
+    def test_shadow_styles_ass_and_preview(self):
+        cues = [app.CaptionLine(1.0, 3.0, "테스트")]
+        with tempfile.TemporaryDirectory() as tmp:
+            for key, marker in (
+                ("Soft halo", r"{\blur4}"),
+                ("Hard 3D", r"{\blur0}"),
+                ("Neon glow", "&H00FF0080"),
+                ("Long diagonal", r"\xshad"),
+                ("Backdrop box", ",3,"),
+            ):
+                p = Path(tmp) / f"{key.replace(' ', '_')}.ass"
+                app.write_ass(
+                    cues, p, title="t", font="Malgun Gothic", font_size=48,
+                    position="Bottom center", primary_color="#FFFFFF", outline_color="#000000",
+                    outline=2.0, shadow=3.0, margin_v=70, shadow_style=key, shadow_color="#8000FF",
+                )
+                self.assertIn(marker, p.read_text(encoding="utf-8-sig"))
+                prev = app.subtitle_style_preview(
+                    "Malgun Gothic", 48, "Bottom center", 70, "#FFFFFF", "#000000",
+                    2.0, 3.0, "테스트", shadow_style=key, shadow_color="#8000FF",
+                )
+                self.assertIn("rgba(128,0,255", prev)
 
 
 if __name__ == "__main__":
