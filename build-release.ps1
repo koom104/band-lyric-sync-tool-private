@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
     [string]$Version = "0.4.1",
     [string]$CompilerPath,
@@ -251,22 +251,33 @@ if (-not $SkipInstaller) {
         throw "Installer payload could not be verified."
     }
     Write-Host "Compiling the Windows installer."
-    & $IsccPath "/Qp" `
-        "/DAppVersion=$Version" `
-        "/DSourceRoot=$PortableRoot" `
-        "/DOutputRoot=$InstallerStaging" `
-        "/DPayloadArchive=$PayloadArchive" `
-        "/DPayloadSize=$PayloadSize" `
-        (Join-Path $Root "packaging\BandLyricSync.iss")
+    $FontRoot = Join-Path $Root "packaging\fonts"
+    $IsccArgs = @(
+        "/Qp",
+        "/DAppVersion=$Version",
+        "/DSourceRoot=$PortableRoot",
+        "/DOutputRoot=$InstallerStaging",
+        "/DPayloadArchive=$PayloadArchive",
+        "/DPayloadSize=$PayloadSize"
+    )
+    if (Test-Path -LiteralPath $FontRoot) {
+        $IsccArgs += "/DFontRoot=$FontRoot"
+    }
+    $IsccArgs += (Join-Path $Root "packaging\BandLyricSync.iss")
+    & $IsccPath @IsccArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Installer creation failed."
     }
     $InstallerName = "BandLyricSync-Setup-$Version-win64.exe"
-    Move-Item -LiteralPath (Join-Path $InstallerStaging $InstallerName) -Destination $ReleaseRoot -Force
+    Get-ChildItem -LiteralPath $InstallerStaging -File | Where-Object {
+        $_.Name -eq $InstallerName -or $_.Name -like "BandLyricSync-Setup-$Version-win64-*.bin"
+    } | ForEach-Object {
+        Move-Item -LiteralPath $_.FullName -Destination $ReleaseRoot -Force
+    }
 }
 
 $Artifacts = @(Get-ChildItem -LiteralPath $ReleaseRoot -File | Where-Object {
-    (-not $SkipInstaller -and $_.Name -eq "BandLyricSync-Setup-$Version-win64.exe") -or
+    (-not $SkipInstaller -and ($_.Name -eq "BandLyricSync-Setup-$Version-win64.exe" -or $_.Name -like "BandLyricSync-Setup-$Version-win64-*.bin")) -or
     (-not $SkipArchive -and $_.Name -eq "BandLyricSync-$Version-portable-win64.zip")
 } | ForEach-Object {
     [PSCustomObject]@{
