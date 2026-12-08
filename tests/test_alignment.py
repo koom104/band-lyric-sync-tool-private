@@ -218,6 +218,61 @@ class AlignmentTests(unittest.TestCase):
         )
         self.assertEqual(isolated, 0)
 
+    def test_draft_skips_a_long_instrumental_only_when_a_vocal_island_dominates(self):
+        regions = [(19, 22), (41, 66)]
+        self.assertEqual(app._dominant_vocal_island(regions, 20, 67, 8), (41, 66))
+        self.assertIsNone(app._dominant_vocal_island([(21, 33), (42, 54)], 20, 56, 6))
+        self.assertIsNone(app._dominant_vocal_island([(44, 46)], 20, 60, 7))
+
+    def test_stable_weak_last_line_needs_a_silent_competing_timing(self):
+        studio = app.CaptionLine(25, 28, "a clear farewell", score=0.63)
+        cue = app.CaptionLine(48.1, 50.8, studio.text)
+        report = {"wide": [48.02, 50.75], "narrow": [48.1, 50.8], "word_probability": 0.12,
+                  "issues": ["low word evidence"]}
+        timings = [(48, 51), (56, 59)]
+        selected = app._audible_timing_choice(studio, cue, report, timings, [(42, 50.4)])
+        self.assertIsNotNone(selected)
+        self.assertAlmostEqual(selected.end, 50.6)
+        self.assertIsNone(app._audible_timing_choice(studio, cue, report, timings, [(42, 50.4), (56, 59)]))
+        self.assertIsNone(app._audible_timing_choice(studio, cue, {**report, "wide": [51, 54]}, timings, [(42, 51)]))
+
+    def test_wordless_chorus_cuts_only_overlap_and_keeps_neighboring_sung_line(self):
+        captions = [app.CaptionLine(1, 5, "real words", lyric_index=1),
+                    app.CaptionLine(5, 6.8, "a recorded repeat", lyric_index=2),
+                    app.CaptionLine(7, 9, "new words", lyric_index=3)]
+        def words(start, end):
+            return [app.VocalWord(start, end, "ohhh", 0.87).__dict__]
+        placed, missed, edits = app._wordless_caption_guard(captions, [[words(4.4, 6.9), words(4.5, 7.0)]])
+        self.assertEqual([(cue.lyric_index, cue.start, cue.end) for cue in placed], [(1, 1, 4.5), (3, 7, 9)])
+        self.assertEqual([row["lyric_index"] for row in missed], [2])
+        self.assertEqual(len(edits), 2)
+
+    def test_chorus_does_not_restore_an_interpolated_repeat_without_performance_words(self):
+        cue = app.CaptionLine(4, 7, "come back home", timing_source="interpolated", lyric_index=2)
+        words = [[[], [app.VocalWord(4.1, 5.3, "mm", 0.5).__dict__]]]
+        kept, removed, changes = app._wordless_caption_guard([cue], words, repeat_keys={"comebackhome"})
+        self.assertFalse(kept)
+        self.assertEqual(removed[0]["lyric_index"], 2)
+        self.assertEqual(changes[0]["reason"], "unsupported-repeat")
+        sung = app.VocalWord(4.2, 5.1, "come back", 0.92).__dict__
+        kept, removed, _ = app._wordless_caption_guard([cue], [[[sung], []]], repeat_keys={"comebackhome"})
+        self.assertEqual(kept, [cue])
+        self.assertFalse(removed)
+
+    def test_two_consistent_lyric_prefixes_leave_a_wordless_pickup_blank(self):
+        cue = app.CaptionLine(4, 9, "come here with me", timing_source="context-vocal", lyric_index=1)
+        def observations(start, next_word):
+            return [app.VocalWord(a, b, w, 0.9).__dict__ for a, b, w in (
+                (start, next_word, "come"), (next_word, 6.7, "here"), (6.7, 7.2, "with"), (7.2, 7.5, "me"),
+            )]
+        views = [[observations(4.3, 6.21), observations(4.98, 6.19)]]
+        kept, missed, changes = app._wordless_caption_guard([cue], views, repeat_keys={"comeherewithme"})
+        self.assertAlmostEqual(kept[0].start, 4.98)
+        self.assertFalse(missed)
+        self.assertEqual(len(changes), 1)
+        kept, _, _ = app._wordless_caption_guard([cue], [[views[0][0], []]], repeat_keys={"comeherewithme"})
+        self.assertEqual(kept, [cue])
+
     def test_context_search_timeout_does_not_drop_confirmed_neighboring_lines(self):
         blocks = [app.LyricBlock(str(i), str(i)) for i in range(3)]
         hints = [(5, 8), (9, 12), (13, 16)]
@@ -1105,6 +1160,326 @@ class AlignmentTests(unittest.TestCase):
         self.assertGreater(score, 0.9)
         self.assertIn("Whisper reference alignment", status)
         self.assertIn("最初の歌詞", mocked.call_args.kwargs["initial_prompt"])
+
+    def test_multi_window_lead_in_tolerates_noisy_quiet_intro_on_full_songs(self):
+        rng = app.np.random.default_rng(23)
+        feature_rate = 10
+        song = app.np.eye(12, dtype=float)[:, rng.integers(0, 12, 120)].repeat(feature_rate, axis=1)
+        lead_in = app.np.eye(12, dtype=float)[:, rng.integers(0, 12, 14)].repeat(feature_rate, axis=1)
+        corrupted_performance = app.np.concatenate((lead_in, song), axis=1)
+        # Corrupt the opening 14s of the song in the live performance to simulate quiet solo + room noise.
+        corrupted_performance[:, 14 * feature_rate : 28 * feature_rate] = app.np.eye(12, dtype=float)[
+            :, rng.integers(0, 12, 14)
+        ].repeat(feature_rate, axis=1)
+        self.assertAlmostEqual(
+            app._detect_performance_lead_in(song, corrupted_performance, feature_rate, 40),
+            14.0,
+            delta=0.5,
+        )
+
+    def test_dtw_trims_both_lead_in_and_lead_out_and_preserves_video_timestamps(self):
+        rng = app.np.random.default_rng(31)
+        feature_rate = 10
+        song = app.np.eye(12, dtype=float)[:, rng.integers(0, 12, 95)].repeat(feature_rate, axis=1)
+        intro = app.np.eye(12, dtype=float)[:, rng.integers(0, 12, 15)].repeat(feature_rate, axis=1)
+        outro = app.np.eye(12, dtype=float)[:, rng.integers(0, 12, 11)].repeat(feature_rate, axis=1)
+        concert = app.np.concatenate((intro, song, outro), axis=1)
+        detected_in = app._detect_performance_lead_in(song, concert, feature_rate, 40)
+        self.assertAlmostEqual(detected_in, 15.0, delta=0.4)
+        trimmed = concert[:, round(detected_in * feature_rate) :]
+        detected_out = app._detect_performance_lead_out(song, trimmed, feature_rate, 30)
+        self.assertAlmostEqual(detected_out, 11.0, delta=0.4)
+
+    def test_hangul_jamo_phrase_matching_recovers_sung_assimilations_without_false_matches(self):
+        sim_close, edge_close = app._lyric_phrase_match(
+            app.normalize_for_lyric_match("하지만 겨우 피어난"),
+            app.normalize_for_lyric_match("아침 안겨우 피어난"),
+        )
+        self.assertGreaterEqual(sim_close, 0.75)
+        self.assertTrue(edge_close)
+
+        sim_unrelated, _ = app._lyric_phrase_match(
+            app.normalize_for_lyric_match("내가 뭘 어쩌겠어"),
+            app.normalize_for_lyric_match("습기 가득한 이곳을"),
+        )
+        self.assertLess(sim_unrelated, 0.45)
+
+    def test_split_lyric_blocks_strips_inline_zero_width_characters(self):
+        blocks = app.split_lyric_blocks("볼 수가 없다는 걸\u200b\n\u2060다음 줄\ufeff", "Every non-empty line", "Line 1")
+        self.assertEqual([b.text for b in blocks], ["볼 수가 없다는 걸", "다음 줄"])
+        self.assertEqual([b.sync_text for b in blocks], ["볼 수가 없다는 걸", "다음 줄"])
+
+    def test_release_topic_channel_is_accepted_only_with_matching_distributor_artist(self):
+        art_track = {
+            "id": "abcdefghijk",
+            "title": "비냄새",
+            "track": "비냄새",
+            "artist": "극동아시아타이거즈",
+            "channel": "Release - Topic",
+            "channel_is_verified": False,
+            "duration": 206,
+            "description": "Provided to YouTube by Distributor\n\nAuto-generated by YouTube.",
+        }
+        artist_keys = app._reference_names("극동아시아타이거즈", channel=True)
+        title_keys = app._reference_names("비냄새")
+        self.assertTrue(app._is_official_reference(art_track, artist_keys, title_keys))
+        wrong_artist = {**art_track, "artist": "Other Band"}
+        self.assertFalse(app._is_official_reference(wrong_artist, artist_keys, title_keys))
+
+    def test_draft_from_anchors_recovers_single_line_before_long_guitar_solo(self):
+        blocks = [app.LyricBlock(text, text) for text in ("chorus line one", "chorus line two", "after solo verse")]
+        anchors = {
+            0: app.CaptionLine(76.7, 81.2, "chorus line one", 0.85, "chorus line one", "draft-transcript"),
+            2: app.CaptionLine(112.1, 114.3, "after solo verse", 0.85, "after solo verse", "draft-transcript"),
+        }
+        vocal_regions = [(65.0, 88.6), (111.1, 140.0)]
+
+        def compare(part, windows):
+            self.assertLessEqual(windows[0][1], 90.5)
+            return (
+                [
+                    app.CaptionLine(77.0, 82.5, part[0].text, 0.5),
+                    app.CaptionLine(82.7, 87.4, part[1].text, 0.4),
+                ],
+                [{"issues": []}, {"issues": []}],
+            )
+
+        captions, reports = app._draft_from_anchors(blocks, anchors, 150.0, compare, vocal_regions=vocal_regions)
+        self.assertEqual(reports[1]["issues"], [])
+        self.assertAlmostEqual(captions[1].start, 82.7, delta=0.1)
+
+    def test_muffled_live_vocals_use_vocal_regions_and_clean_gap_interpolation(self):
+        baseline = [
+            app.CaptionLine(52.3, 55.0, "line one", timing_source="music-consensus", lyric_index=1),
+            app.CaptionLine(55.1, 57.2, "line two", timing_source="", lyric_index=2),
+            app.CaptionLine(57.4, 59.6, "line three", timing_source="music-consensus", lyric_index=3),
+            app.CaptionLine(61.8, 65.2, "muffled four", timing_source="music-consensus", lyric_index=4),
+        ]
+        checked = list(baseline)
+        reports = [
+            {"issues": [], "method": "audio-consensus"},
+            {"issues": ["missing vocal evidence"]},
+            {"issues": [], "method": "audio-consensus"},
+            {
+                "issues": ["low word evidence", "low opening word evidence"],
+                "word_probability": 0.08,
+                "wide": [61.90, 65.10],
+                "narrow": [61.95, 65.20],
+            },
+        ]
+        placed, unplaced, _ = app._export_cover_context(
+            baseline, checked, reports, vocal_regions=[(51.5, 66.0)],
+        )
+        self.assertEqual([c.lyric_index for c in placed], [1, 2, 3, 4])
+        self.assertEqual(unplaced, [])
+        self.assertEqual(placed[1].timing_source, "interpolated")
+        self.assertEqual(placed[1].review_reason, "")
+        self.assertEqual(placed[3].timing_source, "vocal-region")
+
+    def test_direct_untimed_cover_falls_back_to_partial_verified_export_instead_of_aborting(self):
+        blocks = [app.LyricBlock(t, t) for t in ("first phrase", "second phrase", "third phrase", "fourth phrase")]
+        partial_cues = [
+            app.CaptionLine(10, 12, "first phrase", 0.8, "first phrase", "draft-transcript"),
+            app.CaptionLine(13, 15, "second phrase", 0.8, "second phrase", "draft-transcript"),
+            app.CaptionLine(16, 18, "third phrase", 0.8, "third phrase", "draft-transcript"),
+            app.CaptionLine(0, 0, "fourth phrase", 0.0, "fourth phrase", ""),
+        ]
+        partial_diag = [
+            {"issues": []},
+            {"issues": []},
+            {"issues": []},
+            {"issues": ["invalid timing", "missing lyric context"]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            with patch.object(
+                app,
+                "_estimate_untimed_alignment",
+                side_effect=[
+                    (partial_cues, [{"issues": ["low word evidence"]}] * 4, "cpu"),
+                    (partial_cues, partial_diag, "cpu"),
+                ],
+            ):
+                captions, status = app.align_cover_from_untimed_lyrics(blocks, Path("vocals.wav"), job, 25.0, "small", "en")
+            self.assertEqual([c.text for c in captions], ["first phrase", "second phrase", "third phrase"])
+            self.assertIn("3/4줄", status)
+            self.assertTrue((job / "unplaced_reference_lyrics.json").is_file())
+
+    def test_artist_aliases_discovers_bilingual_youtube_artist(self):
+        rows = [
+            {"title": "윤하(YOUNHA) - 오르트구름", "channel": "Official", "uploader": "Official"},
+            {"title": "Bounce - 조용필 (Bounce)", "channel": "Other", "uploader": "Other"},
+        ]
+        aliases = app._artist_aliases(rows, app._reference_names("윤하", channel=True), app._reference_names("오르트구름"))
+        self.assertEqual(aliases.get("younha"), "YOUNHA")
+        bounce_aliases = app._artist_aliases(rows, app._reference_names("조용필", channel=True), app._reference_names("Bounce"))
+        self.assertNotIn("bounce", bounce_aliases)
+
+    def test_youtube_search_confirms_translated_art_track_fallback(self):
+        flat = [{"id": "vwstRC5Jl9w", "title": "Dried Flower", "channel": "優里 Official YouTube Channel", "channel_is_verified": True}]
+        detail = {
+            "id": "vwstRC5Jl9w",
+            "title": "Dried Flower",
+            "track": "Dried Flower",
+            "channel": "優里 Official YouTube Channel",
+            "artist": "Yuuri",
+            "duration": 286,
+            "channel_is_verified": True,
+            "description": "Provided to YouTube by Sony Music\n\nAuto-generated by YouTube.",
+        }
+        with patch.object(app, "_youtube_json_rows", side_effect=[[], flat, [detail]]):
+            found = app._youtube_search_reference("優里", "ドライフラワー")
+        self.assertEqual([item["id"] for item in found], ["vwstRC5Jl9w"])
+
+    def test_rank_lrclib_candidates_rejects_unrelated_artist_without_expected_lines(self):
+        records = [{
+            "artistName": "Soundgarden",
+            "trackName": "Flower",
+            "duration": 206,
+            "syncedLyrics": "[00:50.00] All of seventeen",
+        }]
+        self.assertEqual(app.rank_lrclib_candidates(records, "gongwon", "Flower", 208, None), [])
+
+    def test_draft_audio_consensus_recovers_interior_chorus_when_demucs_gates_vocals(self):
+        studio = [app.CaptionLine(t, t + 3, f"L{i}", 0.9, timing_source="lrclib", lyric_index=i)
+                  for i, t in enumerate((10, 20, 30, 40), 1)]
+        baseline = [app.replace(cue, start=cue.start + 10, end=cue.end + 10) for cue in studio]
+        x = app.np.arange(60, dtype=float)
+        first = x + 10
+        second = first + 0.1
+        reports = [
+            {"issues": []},
+            {"issues": ["missing"]},
+            {"issues": []},
+            {"issues": ["missing"]},
+        ]
+        checked, out_reports = app._draft_audio_consensus(
+            studio, baseline, baseline, reports, x, first, second,
+            vocal_regions=[(20, 23), (40, 43)], require_live_vocals=True,
+        )
+        self.assertEqual(out_reports[1]["issues"], [])
+        self.assertEqual(out_reports[1]["method"], "audio-consensus")
+        self.assertEqual(out_reports[3]["issues"], ["missing"])
+
+    def test_fill_unplaced_cover_captions_interpolates_missing_lines_cleanly(self):
+        baseline = [
+            app.CaptionLine(10, 13, "line 1", lyric_index=1, timing_source="draft-transcript"),
+            app.CaptionLine(13, 16, "line 2", lyric_index=2),
+            app.CaptionLine(32, 35, "line 3", lyric_index=3, timing_source="draft-transcript"),
+            app.CaptionLine(35, 38, "line 4", lyric_index=4),
+        ]
+        placed = [
+            app.CaptionLine(10, 13, "line 1", lyric_index=1, timing_source="catalog-vocal"),
+            app.CaptionLine(32, 35, "line 3", lyric_index=3, timing_source="catalog-vocal"),
+        ]
+        filled = app._fill_unplaced_cover_captions(baseline, placed, 45.0, vocal_regions=[(28, 32)])
+        self.assertEqual([c.lyric_index for c in filled], [1, 2, 3, 4])
+        self.assertGreaterEqual(filled[1].start, 28.0)
+        self.assertLessEqual(filled[1].end, 32.0)
+        self.assertLessEqual(filled[3].end, 45.0)
+
+    def test_draft_from_anchors_recovers_last_line_on_separated_final_vocal_island(self):
+        blocks = [app.LyricBlock(f"line {i}", f"line {i}") for i in range(3)]
+        anchors = {0: app.CaptionLine(10.0, 13.0, "line 0", 0.9, "line 0", "draft-transcript")}
+        regions = [(10.0, 20.0), (42.0, 46.0)]
+
+        def compare(part, windows):
+            if len(part) == 1 and part[0].text == "line 2" and windows[1][0] >= 40.0:
+                return (
+                    [app.CaptionLine(42.5, 45.5, "line 2", 0.65, "line 2")],
+                    [{"wide": [42.5, 45.5], "narrow": [42.5, 45.5], "word_probability": 0.56, "issues": ["uncertain opening word"]}],
+                )
+            return (
+                [app.CaptionLine(windows[1][0], windows[1][0] + 1.0, b.text, 0.01, b.text) for b in part],
+                [{"issues": ["gap inside line"]} for _ in part],
+            )
+
+        cues, _ = app._draft_from_anchors(blocks, anchors, 50.0, compare, vocal_regions=regions)
+        self.assertEqual(cues[2].timing_source, "draft-region")
+        self.assertAlmostEqual(cues[2].start, 42.5)
+        self.assertAlmostEqual(cues[2].end, 45.5)
+
+    def test_draft_from_anchors_recovers_line_after_anchor_and_span_tail(self):
+        blocks = [app.LyricBlock(f"line {i}", f"line {i}") for i in range(4)]
+        anchors = {
+            0: app.CaptionLine(10.0, 13.0, "line 0", 0.9, "line 0", "draft-transcript"),
+            3: app.CaptionLine(50.0, 53.0, "line 3", 0.9, "line 3", "draft-transcript"),
+        }
+        regions = [(10.0, 38.0), (48.0, 54.0)]
+
+        def compare(part, windows):
+            if len(part) == 2 and part[0].text == "line 0" and windows[1][1] <= 20.0:
+                return (
+                    [app.CaptionLine(10.0, 13.0, "line 0", 0.9, "line 0"),
+                     app.CaptionLine(13.5, 16.5, "line 1", 0.8, "line 1")],
+                    [{"issues": []}, {"issues": []}],
+                )
+            if len(part) == 1 and part[0].text == "line 2" and windows[1][0] >= 30.0:
+                return (
+                    [app.CaptionLine(33.5, 37.5, "line 2", 0.48, "line 2")],
+                    [{"wide": [33.5, 37.5], "narrow": [33.5, 37.5], "word_probability": 0.48, "issues": ["uncertain opening word"]}],
+                )
+            return (
+                [app.CaptionLine(windows[1][0], windows[1][0] + 1.0, b.text, 0.01, b.text) for b in part],
+                [{"issues": ["gap inside line"]} for _ in part],
+            )
+
+        cues, _ = app._draft_from_anchors(blocks, anchors, 55.0, compare, vocal_regions=regions)
+        self.assertAlmostEqual(cues[1].start, 13.5)
+        self.assertAlmostEqual(cues[2].start, 33.5)
+
+    def test_fill_unplaced_snaps_to_interior_vocal_island_in_long_gap(self):
+        baseline = [
+            app.CaptionLine(170.0, 171.0, "line 28", lyric_index=28, timing_source="draft-transcript"),
+            app.CaptionLine(171.0, 175.0, "line 29", lyric_index=29),
+            app.CaptionLine(213.6, 217.2, "line 30", lyric_index=30, timing_source="draft-region"),
+        ]
+        placed = [
+            app.CaptionLine(168.0, 170.96, "line 28", lyric_index=28, timing_source="music-consensus"),
+            app.CaptionLine(213.6, 217.2, "line 30", lyric_index=30, timing_source="music-consensus"),
+        ]
+        regions = [(123.7, 183.7), (185.9, 188.2), (191.7, 194.1), (196.5, 217.0)]
+        filled = app._fill_unplaced_cover_captions(baseline, placed, 232.0, vocal_regions=regions)
+        self.assertAlmostEqual(filled[1].start, 191.7)
+        self.assertAlmostEqual(filled[1].end, 194.1)
+
+    def test_locate_song_in_long_video_handles_transposition(self):
+        rng = app.np.random.default_rng(42)
+        rate = 50
+        ref = app.np.repeat((rng.random((12, 20)) ** 4).astype(app.np.float32), 2 * rate, axis=1)
+        perf = app.np.repeat((rng.random((12, 90)) ** 4).astype(app.np.float32), 2 * rate, axis=1)
+        target_start = 75 * rate
+        perf[:, target_start : target_start + ref.shape[1]] = app.np.roll(ref, 3, axis=0)
+        located = app._locate_song_in_long_video(ref, perf, rate)
+        self.assertIsNotNone(located)
+        self.assertLessEqual(located[0], 75.0)
+        self.assertGreaterEqual(located[1], 115.0)
+
+    def test_fetch_youtube_subtitle_lyrics_parses_vtt_cleanly(self):
+        vtt = (
+            "WEBVTT\n\n"
+            "00:00:01.000 --> 00:00:03.000\n[Music]\n\n"
+            "00:00:03.000 --> 00:00:06.000\n첫 번째 가사\n\n"
+            "00:00:06.000 --> 00:00:09.000\n첫 번째 가사\n\n"
+            "00:00:09.000 --> 00:00:12.000\n<i>두 번째 가사</i>\n\n"
+            "00:00:12.000 --> 00:00:15.000\n세 번째 가사\n\n"
+            "00:00:15.000 --> 00:00:18.000\n네 번째 가사\n\n"
+            "00:00:18.000 --> 00:00:21.000\n다섯 번째 가사\n\n"
+            "00:00:21.000 --> 00:00:24.000\n여섯 번째 가사\n"
+        )
+
+        def fake_run(cmd):
+            tmpl = cmd[cmd.index("-o") + 1]
+            Path(tmpl.replace("%(ext)s", "ko.vtt")).write_text(vtt, encoding="utf-8")
+
+        with patch.object(app, "run", side_effect=fake_run):
+            res = app._fetch_youtube_subtitle_lyrics("https://www.youtube.com/watch?v=test123")
+        self.assertIsNotNone(res)
+        text, src = res
+        self.assertEqual(src, "YouTube 자막")
+        self.assertEqual(text.splitlines()[0], "첫 번째 가사")
+        self.assertEqual(text.splitlines()[1], "두 번째 가사")
+        self.assertEqual(len(text.splitlines()), 6)
 
 
 if __name__ == "__main__":

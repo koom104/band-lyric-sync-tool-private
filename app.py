@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 import wave
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -28,16 +29,16 @@ from typing import Iterable
 os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 _cuda_dll_directory = None
-if (
-    os.name == "nt"
-    and sys.argv[1:2] in (["--subtitle-worker"], ["--vocal-timing-worker"])
-    and (cuda_library_path := os.environ.get("BAND_LYRIC_SYNC_CUDA_DLL_DIR"))
-):
+if os.name == "nt":
     try:
-        # Fix the packaged worker's native library load order before Gradio imports.
+        # Load CTranslate2 before Gradio/PyArrow native libraries in every Windows entry point.
         import ctranslate2
 
-        if ctranslate2.get_cuda_device_count():
+        if (
+            sys.argv[1:2] in (["--subtitle-worker"], ["--vocal-timing-worker"])
+            and (cuda_library_path := os.environ.get("BAND_LYRIC_SYNC_CUDA_DLL_DIR"))
+            and ctranslate2.get_cuda_device_count()
+        ):
             _cuda_dll_directory = os.add_dll_directory(cuda_library_path)
             os.environ["PATH"] = cuda_library_path + os.pathsep + os.environ.get("PATH", "")
     except (ImportError, RuntimeError, OSError):
@@ -380,7 +381,7 @@ def _reference_names(value: str, *, channel: bool = False) -> set[str]:
     parts = _REFERENCE_PARTS.split(value)
     names = set()
     for part in parts:
-        for piece in re.split(r"[()\[\]]", part):
+        for piece in re.split(r"[()\[\]『』「」【】]", part):
             names.add(normalize_for_lyric_match(piece))
             if channel:
                 # Artist channels often place the transliteration next to the local name.
@@ -402,6 +403,32 @@ def _reference_artist_keys(entry: dict) -> set[str]:
     metadata = [entry.get("channel") or entry.get("uploader"), entry.get("artist"), entry.get("creator")]
     metadata.extend(entry.get("artists") or [])
     return set().union(*(_reference_names(str(value), channel=True) for value in metadata if value))
+
+
+def _artist_aliases(entries: list[dict], artist_keys: set[str], title_keys: set[str]) -> dict[str, str]:
+    aliases = {}
+    for entry in entries:
+        title = str(entry.get("title") or "")
+        if not title_keys & _reference_names(title):
+            continue
+        candidates = list(_REFERENCE_PARTS.split(title))
+        channel = str(entry.get("channel") or entry.get("uploader") or "")
+        if channel:
+            candidates.append(channel)
+        for part in candidates:
+            for left, right in _REFERENCE_PAIR.findall(part):
+                left, right = left.strip(), right.strip()
+                if bool(_REFERENCE_CJK.search(left)) == bool(_REFERENCE_CJK.search(right)):
+                    continue
+                for local, alternative in ((left, right), (right, left)):
+                    if _reference_names(local, channel=True) & artist_keys:
+                        alt_keys = _reference_names(alternative, channel=True)
+                        if alt_keys & title_keys:
+                            continue
+                        for key in alt_keys:
+                            if key and key not in artist_keys and key not in title_keys:
+                                aliases[key] = alternative
+    return aliases
 
 
 def _title_aliases(entries: list[dict], artist_keys: set[str], title_keys: set[str]) -> dict[str, str]:
@@ -440,10 +467,15 @@ def _reference_version_marker(entry: dict, title_keys: set[str]) -> bool:
     return False
 
 
-def _is_official_reference(entry: dict, artist_keys: set[str], title_keys: set[str]) -> bool:
+def _is_official_reference(
+    entry: dict,
+    artist_keys: set[str],
+    title_keys: set[str],
+    *,
+    allow_translated_art_track: bool = False,
+) -> bool:
     title = str(entry.get("title") or "")
-    if not title_keys & (_reference_names(title) | _reference_names(str(entry.get("track") or ""))):
-        return False
+    title_matched = bool(title_keys & (_reference_names(title) | _reference_names(str(entry.get("track") or ""))))
     if not artist_keys & (_reference_artist_keys(entry) | _reference_names(title)):
         return False
     if (
@@ -456,11 +488,20 @@ def _is_official_reference(entry: dict, artist_keys: set[str], title_keys: set[s
     artist_channel = bool(artist_keys & _reference_names(channel, channel=True))
     verified = bool(entry.get("channel_is_verified"))
     description = str(entry.get("description") or "")
-    topic_channel = artist_channel and bool(re.search(r"\s+-\s+Topic$", channel, re.IGNORECASE))
-    if (
+    is_topic_suffix = bool(re.search(r"\s+-\s+Topic$", channel, re.IGNORECASE))
+    release_topic = is_topic_suffix and channel.strip().casefold() == "release - topic" and bool(
+        artist_keys & _reference_artist_keys(entry)
+    )
+    topic_channel = (artist_channel and is_topic_suffix) or release_topic
+    has_art_track_desc = bool(
         re.search(r"^Provided to YouTube by ", description, re.IGNORECASE | re.MULTILINE)
-        and (verified or topic_channel)
         and re.search(r"^Auto-generated by YouTube\.", description, re.IGNORECASE | re.MULTILINE)
+    )
+    if not title_matched:
+        return bool(allow_translated_art_track and verified and artist_channel and has_art_track_desc and entry.get("track"))
+    if (
+        has_art_track_desc
+        and (verified or topic_channel)
         and bool(title_keys & _reference_names(str(entry.get("track") or "")))
     ):
         return True
@@ -471,45 +512,65 @@ def _youtube_search_reference(artist: str, song_title: str) -> list[dict]:
     def search(*queries: str) -> list[dict]:
         return _youtube_json_rows([f"ytsearch16:{query}" for query in dict.fromkeys(queries)], flat=True)
 
-    def confirm(rows: list[dict]) -> list[dict]:
+    def confirm(rows: list[dict], *, allow_translated: bool = False) -> list[dict]:
         shortlist: dict[str, int] = {}
         for entry in rows:
             video_id = str(entry.get("id") or "")
             flat_title = str(entry.get("title") or "")
             if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
                 continue
-            if not title_keys & _reference_names(flat_title) or _reference_version_marker(entry, title_keys):
+            if _reference_version_marker(entry, title_keys):
                 continue
+            title_ok = bool(title_keys & _reference_names(flat_title))
             artist_channel = bool(artist_keys & _reference_artist_keys(entry))
+            if not title_ok and not (allow_translated and artist_channel and entry.get("channel_is_verified")):
+                continue
             bare_track = normalize_for_lyric_match(flat_title) in title_keys
             if not (artist_channel or bare_track or artist_keys & _reference_names(flat_title)):
                 continue
-            priority = 4 * artist_channel + 2 * bool(entry.get("channel_is_verified")) + bare_track
+            priority = 4 * artist_channel + 2 * bool(entry.get("channel_is_verified")) + bare_track + 2 * title_ok
             shortlist[video_id] = max(shortlist.get(video_id, 0), priority)
         ids = sorted(shortlist, key=shortlist.get, reverse=True)[:6]
         details = _youtube_json_rows([_reference_url(video_id) for video_id in ids]) if ids else []
-        return [entry for entry in details if _is_official_reference(entry, artist_keys, title_keys)]
+        matched = [entry for entry in details if _is_official_reference(entry, artist_keys, title_keys)]
+        if not matched and allow_translated:
+            matched = [
+                entry for entry in details
+                if _is_official_reference(entry, artist_keys, title_keys, allow_translated_art_track=True)
+            ][:1]
+        return matched
 
     artist_keys = _reference_names(artist, channel=True)
     title_keys = _reference_names(song_title)
     query = f"{artist} {song_title}"
     try:
         rows = search(query, f"{query} official audio")
+        artist_aliases = _artist_aliases(rows, artist_keys, title_keys)
+        expanded_artists = list(dict.fromkeys(artist_aliases.values()))[:2]
+        artist_keys.update(key for value in expanded_artists for key in _reference_names(value, channel=True))
         aliases = _title_aliases(rows, artist_keys, title_keys)
         expanded = [value for key, value in aliases.items() if key not in title_keys][:2]
         title_keys.update(normalize_for_lyric_match(value) for value in expanded)
-        if expanded:
-            rows.extend(search(*(f'{artist} "{title}" official audio' for title in expanded)))
+        extra_queries = [f'{artist} "{title}" official audio' for title in expanded]
+        for alt_artist in expanded_artists:
+            extra_queries.append(f'{alt_artist} "{song_title}" official audio')
+            for title in expanded:
+                extra_queries.append(f'{alt_artist} "{title}" official audio')
+        if extra_queries:
+            rows.extend(search(*extra_queries[:4]))
         verified = confirm(rows)
         if verified:
             return verified
 
         # Art tracks sometimes only surface when the query mentions their distributor metadata.
         spaced_artist = re.sub(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ", artist)
-        return confirm(search(
-            f"{song_title} {spaced_artist} Provided to YouTube by",
-            f'"{song_title}" "{spaced_artist}" "Auto-generated by YouTube"',
-        ))
+        return confirm(
+            search(
+                f"{song_title} {spaced_artist} Provided to YouTube by",
+                f'"{song_title}" "{spaced_artist}" "Auto-generated by YouTube"',
+            ),
+            allow_translated=True,
+        )
     except (RuntimeError, OSError, ValueError) as exc:
         raise OfficialReferenceNotFound("YouTube 원곡 검색에 실패했습니다. 연결을 확인하거나 URL을 직접 입력하세요.") from exc
 
@@ -816,6 +877,8 @@ def rank_lrclib_candidates(
             and duration_score >= 0.70
         )
         if title_score < 0.42 or (
+            expected_lines is None and artist.strip() and artist_score < 0.55
+        ) or (
             artist_score < 0.20
             and title_score < 0.82
             and not cross_script_duration_match
@@ -910,9 +973,159 @@ def _catalog_lyrics(artist: str, title: str, album: str, duration: float) -> tup
 def _catalog_reference_metadata(job: Path, artist: str, title: str) -> tuple[str, str, str]:
     info = next((job / "youtube_reference").glob("reference_download*.info.json"), None)
     payload = json.loads(info.read_text(encoding="utf-8")) if info else {}
-    if not _is_official_reference(payload, _reference_names(artist, channel=True), _reference_names(title)):
+    artist_keys = _reference_names(artist, channel=True)
+    title_keys = _reference_names(title)
+    if payload:
+        title_aliases = _title_aliases([payload], artist_keys | _reference_artist_keys(payload), title_keys)
+        title_keys.update(normalize_for_lyric_match(v) for v in title_aliases.values())
+        artist_aliases = _artist_aliases([payload], artist_keys, title_keys)
+        artist_keys.update(k for v in artist_aliases.values() for k in _reference_names(v, channel=True))
+    if not _is_official_reference(payload, artist_keys, title_keys, allow_translated_art_track=True):
         raise gr.Error("가사를 자동으로 가져오려면 앨범 정보가 있는 YouTube 공식 음원을 지정하세요.")
     return artist, title, str(payload.get("album") or "").strip()
+
+
+def _fetch_youtube_subtitle_lyrics(youtube_url: str) -> tuple[str, str] | None:
+    """Fetch creator-provided YouTube subtitles as plain lyrics when other sources lack them."""
+    if not youtube_url or not youtube_url.strip():
+        return None
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out_tmpl = str(Path(tmp) / "sub.%(ext)s")
+        try:
+            run([
+                sys.executable, "-m", "yt_dlp",
+                "--skip-download", "--no-playlist", "--no-warnings",
+                "--write-subs", "--sub-langs", "ko,ja,en,ja-JP,en-US",
+                "--sub-format", "vtt/srt", "-o", out_tmpl, "--", youtube_url.strip(),
+            ])
+        except (RuntimeError, OSError):
+            return None
+        sub_files = sorted(
+            p for p in Path(tmp).iterdir()
+            if p.is_file() and p.suffix.lower() in {".vtt", ".srt"}
+        )
+        if not sub_files:
+            return None
+        raw = sub_files[0].read_text(encoding="utf-8", errors="replace")
+    lines: list[str] = []
+    for raw_line in raw.splitlines():
+        line = re.sub(r"<[^>]+>", "", raw_line).strip()
+        if (
+            not line
+            or line.upper() == "WEBVTT"
+            or line.startswith(("Kind:", "Language:", "NOTE"))
+            or re.fullmatch(r"\d+", line)
+            or "-->" in line
+            or re.fullmatch(r"[\[(](?:음악|박수|환호|music|applause|laughter|♪+)[\])]", line, re.I)
+            or re.fullmatch(r"[♪\s]+", line)
+        ):
+            continue
+        if not lines or lines[-1] != line:
+            lines.append(line)
+    if len(lines) < 6:
+        return None
+    return "\n".join(lines), "YouTube 자막"
+
+
+def _fetch_auto_plain_lyrics(
+    artist: str,
+    song_title: str,
+    source_artist: str,
+    source_title: str,
+    duration: float | None,
+    youtube_url: str = "",
+) -> tuple[str, str] | None:
+    """Fetch verified plain lyrics from LRCLIB or Melon when synced lyrics are unavailable."""
+    queries = list(dict.fromkeys([
+        (source_artist.strip(), source_title.strip()),
+        (artist.strip(), song_title.strip()),
+    ]))
+    best_lrclib: tuple[float, str] | None = None
+    for q_artist, q_title in queries:
+        if not q_artist or not q_title:
+            continue
+        try:
+            records, _ = search_lrclib_candidates(q_artist, q_title)
+        except Exception:
+            records = []
+        for record in records:
+            plain = str(record.get("plainLyrics") or "").strip()
+            if not plain:
+                continue
+            r_artist = str(record.get("artistName") or "")
+            r_title = str(record.get("trackName") or "")
+            if _metadata_similarity(q_artist, r_artist) < 0.72 or _metadata_similarity(q_title, r_title) < 0.72:
+                continue
+            if duration and record.get("duration"):
+                try:
+                    delta = abs(float(record["duration"]) - duration)
+                except (TypeError, ValueError):
+                    continue
+                if delta > 8.0:
+                    continue
+            else:
+                delta = 0.0
+            if best_lrclib is None or delta < best_lrclib[0]:
+                best_lrclib = (delta, plain)
+    if best_lrclib is not None:
+        return best_lrclib[1], "LRCLIB 일반 가사"
+
+    import html as html_lib
+    import urllib.parse
+    import urllib.request
+
+    artist_keys = set().union(*(_reference_names(a, channel=True) for a, _ in queries if a))
+    title_keys = set().union(*(_reference_names(t) for _, t in queries if t))
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    seen_ids: list[str] = []
+    for q_artist, q_title in queries:
+        if not q_artist or not q_title:
+            continue
+        q = urllib.parse.quote(f"{q_artist} {q_title}")
+        for search_url in (
+            f"https://www.melon.com/search/lyric/index.htm?q={q}",
+            f"https://www.melon.com/search/song/index.htm?q={q}",
+        ):
+            try:
+                page = urllib.request.urlopen(
+                    urllib.request.Request(search_url, headers=headers), timeout=8,
+                ).read().decode("utf-8", errors="replace")
+            except Exception:
+                continue
+            for sid in re.findall(r"goSongDetail\('(\d+)'\)", page):
+                if sid not in seen_ids:
+                    seen_ids.append(sid)
+    for sid in seen_ids[:6]:
+        try:
+            spage = urllib.request.urlopen(
+                urllib.request.Request(f"https://www.melon.com/song/detail.htm?songId={sid}", headers=headers),
+                timeout=8,
+            ).read().decode("utf-8", errors="replace")
+        except Exception:
+            continue
+        sn_m = re.search(r'<div class="song_name">.*?</strong>\s*(.*?)\s*</div>', spage, re.S)
+        ar_m = re.search(r'<div class="artist">(.*?)</div>', spage, re.S)
+        ly_m = re.search(r'<div class="lyric"[^>]*id="d_video_summary"[^>]*>(.*?)</div>', spage, re.S)
+        if not (sn_m and ar_m and ly_m):
+            continue
+        found_title = html_lib.unescape(re.sub(r"<[^>]+>", "", sn_m.group(1))).strip()
+        found_artist = html_lib.unescape(re.sub(r"<[^>]+>", "", ar_m.group(1))).strip()
+        title_ok = bool(_reference_names(found_title) & title_keys) or any(
+            _metadata_similarity(found_title, t) >= 0.78 for _, t in queries if t
+        )
+        artist_ok = bool(_reference_names(found_artist, channel=True) & artist_keys) or any(
+            _metadata_similarity(found_artist, a) >= 0.78 for a, _ in queries if a
+        )
+        if not (title_ok and artist_ok):
+            continue
+        raw_lyrics = re.sub(r"<br\s*/?>", "\n", ly_m.group(1), flags=re.I)
+        plain = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_lyrics)).strip()
+        lines = [line.strip() for line in plain.splitlines() if line.strip()]
+        if len(lines) >= 4:
+            return "\n".join(lines), "Melon 가사"
+    return _fetch_youtube_subtitle_lyrics(youtube_url)
 
 
 def _catalog_overrides(lyrics: str) -> list[tuple[str, str]] | None:
@@ -1022,6 +1235,7 @@ def choose_sync_text(display_text: str, sync_source: str) -> str:
 
 def split_lyric_blocks(lyrics: str, grouping: str, sync_source: str) -> list[LyricBlock]:
     cleaned = re.sub(r"\[[^\]]+\]", "", lyrics).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = re.sub(r"[\u200b-\u200d\u2060\ufeff]", "", cleaned)
     cleaned = "\n".join(
         line if any(char.isprintable() and not char.isspace() for char in line) else ""
         for line in cleaned.split("\n")
@@ -1055,6 +1269,54 @@ def normalize_for_lyric_match(text: str) -> str:
     # Keep CJK/kana/hangul/latin/numbers and remove punctuation. This works better for Japanese LRC.
     text = re.sub(r"[^\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a30-9a-z]+", "", text)
     return text
+
+
+_HANGUL_CHOSEONG = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+_HANGUL_JUNGSEONG = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ"
+_HANGUL_JONGSEONG = ("", *"ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ")
+
+
+def _phonetic_jamo_key(text: str) -> str:
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3:
+            idx = code - 0xAC00
+            cho = idx // 588
+            jung = (idx % 588) // 28
+            jong = idx % 28
+            # Omit silent initial 'ㅇ' so resyllabification and liaison match across words.
+            if _HANGUL_CHOSEONG[cho] != "ㅇ":
+                out.append(_HANGUL_CHOSEONG[cho])
+            out.append(_HANGUL_JUNGSEONG[jung])
+            if jong:
+                out.append(_HANGUL_JONGSEONG[jong])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _lyric_phrase_match(phrase: str, content: str) -> tuple[float, bool]:
+    matcher = SequenceMatcher(None, phrase, content, autojunk=False)
+    ratio = matcher.ratio()
+    edge_ok = (
+        content[:2] == phrase[:2]
+        or content[-2:] == phrase[-2:]
+        or matcher.find_longest_match().size >= max(4, 0.45 * len(phrase))
+    )
+    jamo_phrase = _phonetic_jamo_key(phrase)
+    jamo_content = _phonetic_jamo_key(content)
+    if jamo_phrase != phrase or jamo_content != content:
+        jamo_matcher = SequenceMatcher(None, jamo_phrase, jamo_content, autojunk=False)
+        jamo_ratio = jamo_matcher.ratio() * 0.96
+        jamo_edge = (
+            jamo_content[:3] == jamo_phrase[:3]
+            or jamo_content[-3:] == jamo_phrase[-3:]
+            or jamo_matcher.find_longest_match().size >= max(5, 0.42 * len(jamo_phrase))
+        )
+        if jamo_ratio > ratio:
+            return jamo_ratio, (edge_ok or jamo_edge)
+    return ratio, edge_ok
 
 
 def similarity(left: str, right: str) -> float:
@@ -1249,6 +1511,161 @@ def transcribe_vocal_words(
         # Missing CUDA libraries or a device error may only appear during iteration.
         pass
     return recognize("cpu", "int8"), "CPU" + fallback_note
+
+
+def _chorus_wordless_windows(captions, duration):
+    keys = [normalize_for_lyric_match(cue.sync_text or cue.text) for cue in captions]
+    counts = Counter(key for key in keys if len(key) >= 9)
+    spans = []
+    for cue, key in zip(captions, keys):
+        if counts[key] < 2:
+            continue
+        if spans and cue.start - spans[-1][1] <= 4 and cue.end - spans[-1][0] <= 25:
+            spans[-1] = (spans[-1][0], cue.end)
+        else:
+            spans.append((cue.start, cue.end))
+    return [(max(0, start), min(duration, end)) for start, end in spans[:9]]
+
+
+def _wordless_runs(words):
+    vocable = re.compile(r"(?:[oaue]h{1,5}|o{2,}h*|a{2,}h*|h+m+|m{2,}|wh?o+a+h*|[아오우으음흠워]+)")
+    groups, current = [], []
+    for word in words:
+        key = normalize_for_lyric_match(word.text)
+        if not key or word.end <= word.start or word.end - word.start > 4:
+            continue
+        if current and (not vocable.fullmatch(key) or word.start - current[-1].end > 0.55):
+            groups.append(current)
+            current = []
+        if vocable.fullmatch(key) and (word.probability or 0) >= 0.20:
+            current.append(word)
+    if current:
+        groups.append(current)
+    return [(group[0].start, group[-1].end, max(w.probability or 0 for w in group)) for group in groups
+            if group[-1].end - group[0].start >= (0.60 if len(group) > 1 else 0.76)
+            and (len(group) > 1 or (group[0].probability or 0) >= 0.38)]
+
+
+def _scan_wordless_performance(audio: Path, mix: Path, model_size: str, language: str, windows):
+    if _needs_vocal_timing_worker():
+        return _run_vocal_timing_worker("wordless", {"audio": str(audio), "mix": str(mix),
+            "model_size": model_size, "language": language, "windows": windows})
+    from faster_whisper.audio import decode_audio
+
+    model = _preloaded_vocal_model or _preload_vocal_model(model_size)[0]
+    samples = decode_audio(str(audio))
+    mixed = decode_audio(str(mix)) if mix.is_file() and mix != audio else samples
+    analyses = []
+    for start, stop in windows:
+        pair = []
+        for data, pad, tail in ((samples, 1.25, 3.0), (mixed, 2.8, 4.2)):
+            a, b = max(0, start - pad), min(stop + tail, len(data) / 16000)
+            if b - a < 0.55:
+                pair.append([])
+                continue
+            segments, _ = model.transcribe(data[round(a * 16000):round(b * 16000)],
+                language=language if language != "auto" else None, temperature=0.0, beam_size=3,
+                condition_on_previous_text=False, no_speech_threshold=None, word_timestamps=True, max_new_tokens=105)
+            words = [VocalWord(w.start + a, w.end + a, w.word, w.probability)
+                     for section in segments for w in (section.words or [])]
+            pair.append([w.__dict__ for w in words])
+        analyses.append(pair)
+    return {"analyses": analyses}
+
+
+def _wordless_caption_guard(captions, analyses, *, repeat_keys=()):
+    pairs = [[[VocalWord(**w) for w in words] for words in pair] for pair in analyses]
+    shared, one_sided = [], []
+    for left, right in pairs:
+        a_runs, b_runs = _wordless_runs(left), _wordless_runs(right)
+        for a, b, _ in a_runs:
+            for c, d, _ in b_runs:
+                start, end = max(a, c), min(b, d)
+                if end - start >= 0.42:
+                    shared.append((start, end))
+        one_sided.extend((start, end, opposite) for runs, opposite in ((a_runs, right), (b_runs, left))
+                         for start, end, score in runs if score >= 0.60)
+
+    trimmed, omitted, changes = [], [], []
+    inferred = {"interpolated", "music-consensus", "vocal-region", "reference", "context-agreement"}
+    reference_only = {"interpolated", "music-consensus", "vocal-region", "reference"}
+
+    def nearby_text(words, start, end):
+        return "".join(normalize_for_lyric_match(w.text) for w in words
+                       if w.end > start + 0.12 and w.start < end - 0.12)
+
+    def matches_words(expected, text):
+        match = SequenceMatcher(None, expected, text, autojunk=False).find_longest_match()
+        return match.size >= max(5, len(expected) * 0.25)
+
+    def prefix_anchors(expected, cue, words):
+        for i, first in enumerate(words[:-1]):
+            if not cue.start - 1.4 <= first.start <= cue.start + 2.1:
+                continue
+            joined, end = "", first.start
+            for j, word in enumerate(words[i:i + 5]):
+                if word.start - end > 0.7 or word.end - first.start > 3:
+                    break
+                joined += normalize_for_lyric_match(word.text)
+                end = word.end
+                if not joined or not expected.startswith(joined):
+                    break
+                if j >= 2 and len(joined) >= 10:
+                    yield first.start, words[i + 1].start
+                    break
+
+    for cue in captions:
+        blockers = list(shared)
+        expected = normalize_for_lyric_match(cue.sync_text or cue.text)
+        unsupported_repeat = False
+        if expected in repeat_keys:
+            for left, right in pairs:
+                for earlier, next_word in prefix_anchors(expected, cue, left):
+                    for later, other_next in prefix_anchors(expected, cue, right):
+                        onset = max(earlier, later)
+                        if (abs(next_word - other_next) <= 0.25 and abs(earlier - later) <= 0.82
+                                and onset <= min(next_word, other_next) - 0.08
+                                and 0.5 <= onset - cue.start <= 1.8 and cue.end - onset >= 1):
+                            # The first token can be stretched backwards over the pickup.
+                            blockers.append((cue.start, onset))
+        if cue.timing_source in inferred:
+            for start, end, words in one_sided:
+                if min(cue.end, end) - max(cue.start, start) < 0.55:
+                    continue
+                simultaneous = nearby_text(words, max(cue.start, start), min(cue.end, end))
+                if not matches_words(expected, simultaneous):
+                    blockers.append((start, end))
+            if cue.timing_source in reference_only and expected in repeat_keys:
+                around = [words for pair in pairs for words in pair if nearby_text(words, cue.start - 5, cue.end + 5)]
+                # A vocal tone or the original beat alone does not establish that the lyric was sung.
+                unsupported_repeat = bool(around) and not any(
+                    matches_words(expected, nearby_text(words, cue.start - 0.3, cue.end + 0.3)) for words in around
+                )
+        fragments = [] if unsupported_repeat else [(cue.start, cue.end)]
+        for a, b in sorted(blockers):
+            next_fragments = []
+            for start, end in fragments:
+                if min(b, end) - max(a, start) < 0.30:
+                    next_fragments.append((start, end))
+                else:
+                    if a - start >= 0.48:
+                        next_fragments.append((start, a))
+                    if end - b >= 0.48:
+                        next_fragments.append((b, end))
+            fragments = next_fragments
+        if not fragments:
+            reason = ("공연에서 가사 단어를 확인하지 못한 반복 후렴 (추정 자막 제외)" if unsupported_repeat
+                      else "공연에서 가사 대신 허밍·추임새가 들리는 구간")
+            omitted.append({"lyric_index": cue.lyric_index, "text": cue.text, "start": None, "end": None,
+                            "review_reason": reason})
+            changes.append({"lyric_index": cue.lyric_index, "before": [cue.start, cue.end], "after": None,
+                            "reason": "unsupported-repeat" if unsupported_repeat else "wordless"})
+            continue
+        new = max(fragments, key=lambda span: span[1] - span[0])
+        if new != (cue.start, cue.end):
+            changes.append({"lyric_index": cue.lyric_index, "before": [cue.start, cue.end], "after": new})
+        trimmed.append(replace(cue, start=new[0], end=new[1]))
+    return trimmed, omitted, changes
 
 
 def align_cover_vocal_anchors(
@@ -1922,10 +2339,20 @@ def _detect_performance_lead_in(
     stride = max(1, round(feature_rate / 5))
     rate = feature_rate / stride
     last_frame = (perf_chroma.shape[1] - 1) // stride
-    last_reference_frame = round(47 * rate) - 1
-    max_frame = min(round(max_delay * rate), last_frame - round(0.9 * last_reference_frame))
+    base_reference_frame = round(47 * rate) - 1
+    max_frame = min(round(max_delay * rate), last_frame - round(0.9 * base_reference_frame))
     if max_frame < round(3 * rate) or (ref_chroma.shape[1] - 1) // stride < round(47 * rate):
         return 0.0
+
+    ref_total_sec = (ref_chroma.shape[1] - 1) / feature_rate
+    windows: list[tuple[int, int]] = [(3, 17), (18, 32), (33, 47)]
+    if ref_total_sec >= 70:
+        upper = min(ref_total_sec - 17, 165.0)
+        count = min(5, max(1, int((upper - 48) // 20) + 1))
+        for start_val in np.linspace(48, upper, num=count):
+            s_int = int(round(float(start_val)))
+            if s_int >= windows[-1][1] + 1 and s_int + 14 <= ref_total_sec - 1:
+                windows.append((s_int, s_int + 14))
 
     def normalize(chroma: np.ndarray) -> np.ndarray:
         smooth = uniform_filter1d(chroma, max(1, round(0.74 * feature_rate)), axis=1)[:, ::stride]
@@ -1935,32 +2362,134 @@ def _detect_performance_lead_in(
     performance = normalize(perf_chroma)
     delays = np.arange(max_frame + 1)
     tempo_ratios = np.linspace(0.9, 1.1, 9)
-    eligible = np.rint(tempo_ratios * last_reference_frame).astype(int)[:, None] + delays <= last_frame
-    trials = []
-    for start, end in ((3, 17), (18, 32), (33, 47)):
-        frames = np.arange(round(start * rate), round(end * rate))
-        positions = np.rint(tempo_ratios[:, None] * frames).astype(int)[:, :, None] + delays
-        trials.append((reference[:, frames], performance[:, np.minimum(positions, last_frame)]))
 
-    per_window = np.asarray([
-        [np.einsum("ft,frtd->rd", source, np.roll(target, pitch, axis=0)) / source.shape[1]
-         for source, target in trials]
-        for pitch in range(ref_chroma.shape[0])
-    ])
-    per_window = np.where(eligible, per_window, -np.inf)
-    mean_score = per_window.mean(axis=1)
-    pitch, tempo, delay = np.unravel_index(mean_score.argmax(), mean_score.shape)
-    best = mean_score[pitch, tempo, delay]
-    estimates = per_window[pitch].max(axis=1).argmax(axis=1)
-    far = np.abs(delays - delay) > round(2 * rate)
+    if len(windows) < 5:
+        eligible = np.rint(tempo_ratios * base_reference_frame).astype(int)[:, None] + delays <= last_frame
+        trials = []
+        for start, end in windows:
+            frames = np.arange(round(start * rate), round(end * rate))
+            positions = np.rint(tempo_ratios[:, None] * frames).astype(int)[:, :, None] + delays
+            trials.append((reference[:, frames], performance[:, np.minimum(positions, last_frame)]))
+        per_window = np.asarray([
+            [np.einsum("ft,frtd->rd", source, np.roll(target, pitch, axis=0)) / source.shape[1]
+             for source, target in trials]
+            for pitch in range(ref_chroma.shape[0])
+        ])
+        per_window = np.where(eligible, per_window, -np.inf)
+        mean_score = per_window.mean(axis=1)
+        pitch, tempo, delay = np.unravel_index(mean_score.argmax(), mean_score.shape)
+        best = mean_score[pitch, tempo, delay]
+        estimates = per_window[pitch].max(axis=1).argmax(axis=1)
+        far = np.abs(delays - delay) > round(2 * rate)
+        if (
+            delay < round(3 * rate) or per_window[pitch, :, tempo, delay].min() < 0.74
+            or np.max(np.abs(estimates - delay)) > round(2 * rate)
+            or best - mean_score[:, :, 0].max() < 0.065
+            or (far.any() and best - mean_score[:, :, far].max() < 0.035)
+        ):
+            return 0.0
+        return float(delay / rate)
+
+    window_scores = []
+    window_elig = []
+    for start, end in windows:
+        frames = np.arange(round(start * rate), round(end * rate))
+        elig = (np.rint(tempo_ratios * frames[-1]).astype(int)[:, None] + delays) <= last_frame
+        positions = np.rint(tempo_ratios[:, None] * frames).astype(int)[:, :, None] + delays
+        target = performance[:, np.minimum(positions, last_frame)]
+        source = reference[:, frames]
+        scores_p = np.asarray([
+            np.einsum("ft,frtd->rd", source, np.roll(target, pitch, axis=0)) / source.shape[1]
+            for pitch in range(ref_chroma.shape[0])
+        ])
+        window_scores.append(scores_p)
+        window_elig.append(elig)
+
+    per_window = np.stack(window_scores, axis=1)
+    elig_mask = np.stack(window_elig, axis=0)[None, :, :, :]
+    valid_counts = elig_mask.sum(axis=1)
+    k = len(windows) - 2
+    masked = np.where(elig_mask, per_window, -1.0)
+    top_k = np.partition(masked, len(windows) - k, axis=1)[:, -k:, :, :]
+    agg_score = np.where(valid_counts >= k, top_k.mean(axis=1), -np.inf)
+    min_in_top = top_k.min(axis=1)
+
+    pitch, tempo, delay = np.unravel_index(agg_score.argmax(), agg_score.shape)
+    best = agg_score[pitch, tempo, delay]
+    if not np.isfinite(best):
+        return 0.0
+    w_at_pt = masked[pitch, :, tempo, :]
+    w_valid = elig_mask[0, :, tempo, delay]
+    w_est = w_at_pt.argmax(axis=1)
+    agree = w_valid & (np.abs(w_est - delay) <= round(2.5 * rate)) & (w_at_pt[:, delay] >= 0.68)
+    far = np.abs(delays - delay) > round(2.5 * rate)
     if (
-        delay < round(3 * rate) or per_window[pitch, :, tempo, delay].min() < 0.74
-        or np.max(np.abs(estimates - delay)) > round(2 * rate)
-        or best - mean_score[:, :, 0].max() < 0.065
-        or (far.any() and best - mean_score[:, :, far].max() < 0.035)
+        delay < round(3 * rate)
+        or min_in_top[pitch, tempo, delay] < 0.70
+        or int(agree.sum()) < min(3, k)
+        or best - agg_score[:, :, 0].max() < 0.055
+        or (far.any() and best - agg_score[:, :, far].max() < 0.035)
     ):
         return 0.0
     return float(delay / rate)
+
+
+def _detect_performance_lead_out(
+    ref_chroma: np.ndarray, perf_chroma: np.ndarray, feature_rate: int, max_trim: float,
+) -> float:
+    ref_dur = ref_chroma.shape[1] / feature_rate
+    perf_dur = perf_chroma.shape[1] / feature_rate
+    extra = perf_dur - ref_dur
+    if extra < 4.0 or ref_dur < 47.0:
+        return 0.0
+    return _detect_performance_lead_in(
+        ref_chroma[:, ::-1], perf_chroma[:, ::-1], feature_rate, min(max_trim, extra + 8.0),
+    )
+
+
+def _locate_song_in_long_video(
+    ref_chroma: np.ndarray, perf_chroma: np.ndarray, feature_rate: int,
+) -> tuple[float, float] | None:
+    """Locate a single song inside a long multi-song video via coarse chroma correlation."""
+    from scipy.ndimage import uniform_filter1d
+
+    stride = max(1, round(feature_rate * 0.5))
+    rate = feature_rate / stride
+    ref_dur = ref_chroma.shape[1] / feature_rate
+    if ref_dur < 30.0 or perf_chroma.shape[1] <= ref_chroma.shape[1]:
+        return None
+
+    def coarse(chroma: np.ndarray) -> np.ndarray:
+        sm = uniform_filter1d(chroma, max(1, round(1.5 * feature_rate)), axis=1)[:, ::stride]
+        return sm / np.maximum(1e-8, np.linalg.norm(sm, axis=0, keepdims=True))
+
+    ref_c = coarse(ref_chroma)
+    perf_c = coarse(perf_chroma)
+    win_len = ref_c.shape[1]
+    if perf_c.shape[1] <= win_len + 4:
+        return None
+    # Subsample every 2 frames (1 Hz) inside the window for fast cross-correlation across 1-hour videos.
+    step = 2
+    ref_sub = ref_c[:, ::step]
+    n_lags = perf_c.shape[1] - win_len + 1
+    scores = np.empty((ref_c.shape[0], n_lags), dtype=np.float32)
+    for pitch in range(ref_c.shape[0]):
+        rolled = np.roll(perf_c, pitch, axis=0)
+        acc = np.zeros(n_lags, dtype=np.float32)
+        for col_idx in range(ref_sub.shape[1]):
+            offset = col_idx * step
+            acc += ref_sub[:, col_idx] @ rolled[:, offset : offset + n_lags]
+        scores[pitch] = acc / max(1, ref_sub.shape[1])
+    best_per_lag = scores.max(axis=0)
+    best_lag = int(best_per_lag.argmax())
+    best_score = float(best_per_lag[best_lag])
+    far = np.abs(np.arange(n_lags) - best_lag) > round(20.0 * rate)
+    margin = best_score - float(best_per_lag[far].max()) if far.any() else best_score
+    if best_score < 0.65 or margin < 0.035:
+        return None
+    start_sec = max(0.0, best_lag / rate - 12.0)
+    end_sec = min(perf_chroma.shape[1] / feature_rate, best_lag / rate + ref_dur * 1.12 + 12.0)
+    return start_sec, end_sec
 
 
 def build_dtw_time_map(reference_audio: Path, performance_audio: Path, work_dir: Path) -> tuple[np.ndarray, np.ndarray, str]:
@@ -1976,7 +2505,8 @@ def build_dtw_time_map(reference_audio: Path, performance_audio: Path, work_dir:
         raise gr.Error("Reference audio DTW failed: audio is too short.")
     reference_duration = y_ref.size / sample_rate
     performance_duration = y_perf.size / sample_rate
-    max_lead_in = 60.0
+    max_lead_in = 180.0
+    max_lead_out = 120.0
 
     def duration_error() -> gr.Error:
         return gr.Error(
@@ -1984,23 +2514,49 @@ def build_dtw_time_map(reference_audio: Path, performance_audio: Path, work_dir:
             "안전하게 정렬할 수 없습니다. 오프닝을 제외할 근거가 부족하거나 본편 길이 차이가 큽니다."
         )
 
-    if reference_duration > performance_duration * 1.18 or performance_duration > reference_duration * 1.18 + max_lead_in:
+    if reference_duration > performance_duration * 1.18:
         raise duration_error()
     ref_chroma, ref_onset = _music_sync_features(y_ref, sample_rate, hop_length)
     perf_chroma, perf_onset = _music_sync_features(y_perf, sample_rate, hop_length)
     lead_in = 0.0
-    extra = performance_duration - reference_duration
+    lead_out = 0.0
+    if performance_duration > reference_duration * 1.18 + max_lead_in + max_lead_out:
+        located = _locate_song_in_long_video(ref_chroma, perf_chroma, feature_rate)
+        if located is None:
+            raise duration_error()
+        coarse_start, coarse_end = located
+        start_frame = round(coarse_start * feature_rate)
+        end_frame = min(perf_chroma.shape[1], round(coarse_end * feature_rate))
+        lead_in = start_frame / feature_rate
+        lead_out = (perf_chroma.shape[1] - end_frame) / feature_rate
+        y_perf = y_perf[start_frame * hop_length : min(y_perf.size, end_frame * hop_length)]
+        perf_chroma = perf_chroma[:, start_frame:end_frame]
+        perf_onset = perf_onset[:, start_frame:end_frame]
+        performance_duration = perf_chroma.shape[1] / feature_rate + lead_in
+    extra = (perf_chroma.shape[1] / feature_rate) - reference_duration
     if extra >= 5.0:
         proposed = _detect_performance_lead_in(
             ref_chroma, perf_chroma, feature_rate, min(max_lead_in, extra + 8),
         )
         frames = round(proposed * feature_rate)
-        if frames and reference_duration <= (performance_duration - frames / feature_rate) * 1.18:
-            lead_in = frames / feature_rate
+        if frames and reference_duration <= (perf_chroma.shape[1] / feature_rate - frames / feature_rate) * 1.18:
+            lead_in += frames / feature_rate
             y_perf = y_perf[frames * hop_length:]
             perf_chroma = perf_chroma[:, frames:]
             perf_onset = perf_onset[:, frames:]
-    aligned_performance_duration = performance_duration - lead_in
+    aligned_performance_duration = perf_chroma.shape[1] / feature_rate
+    remaining_extra = aligned_performance_duration - reference_duration
+    if remaining_extra >= 4.0:
+        proposed_out = _detect_performance_lead_out(
+            ref_chroma, perf_chroma, feature_rate, min(max_lead_out, remaining_extra + 8),
+        )
+        out_frames = round(proposed_out * feature_rate)
+        if out_frames and out_frames < perf_chroma.shape[1] and reference_duration <= (aligned_performance_duration - out_frames / feature_rate) * 1.18:
+            lead_out += out_frames / feature_rate
+            y_perf = y_perf[: max(sample_rate, y_perf.size - out_frames * hop_length)]
+            perf_chroma = perf_chroma[:, : perf_chroma.shape[1] - out_frames]
+            perf_onset = perf_onset[:, : perf_onset.shape[1] - out_frames]
+            aligned_performance_duration -= out_frames / feature_rate
     if max(reference_duration, aligned_performance_duration) > min(reference_duration, aligned_performance_duration) * 1.18:
         raise duration_error()
     multiscale_result = None
@@ -2126,6 +2682,7 @@ def build_dtw_time_map(reference_audio: Path, performance_audio: Path, work_dir:
         "selected": selected,
         "chroma_shift": chroma_shift,
         "performance_lead_in_seconds": lead_in,
+        "performance_lead_out_seconds": lead_out,
         "multiscale_quality": (
             multiscale_quality if np.isfinite(multiscale_quality) else None
         ),
@@ -2153,6 +2710,8 @@ def build_dtw_time_map(reference_audio: Path, performance_audio: Path, work_dir:
     )
     if lead_in:
         status += f" / 공연 선행 구간 {lead_in:.2f}초는 정렬에서만 제외"
+    if lead_out:
+        status += f" / 공연 후행 구간 {lead_out:.2f}초는 정렬에서만 제외"
     return ref_axis, perf_axis, status
 
 
@@ -3133,7 +3692,8 @@ def _review_reference_trial(
                           0.045 <= float(word["end"]) - float(word["start"]) <= 2.5
                           and float(word.get("probability") or 0) >= 0.18), None)
             if onset is not None and onset - float(segment["start"]) > 0.65:
-                segment = {**segment, "start": onset}
+                trimmed_words = [word for word in words if float(word["end"]) > onset + 0.02]
+                segment = {**segment, "start": onset, **({"words": trimmed_words} if trimmed_words else {})}
                 adjusted.add(index)
         cleaned.append(segment)
     captions, diagnostics = _review_direct_alignment(blocks, cleaned, duration)
@@ -3368,15 +3928,47 @@ def _estimate_untimed_alignment(
             trials.append(([replace(cue, start=cue.start + start, end=cue.end + start) for cue in local], checks))
         return _compare_cover_opening_trials(trials)
 
-    def recognize_window(model, start, end, *, studio=False):
+    def recognize_window(model, start, end, *, studio=False, use_vad=False):
         check_time()
         segments, _ = model.transcribe_original(
             samples[round(start * 16000):round(end * 16000)], language=align_language,
-            word_timestamps=True, vad_filter=False, condition_on_previous_text=False, beam_size=3,
+            word_timestamps=True, vad_filter=use_vad, condition_on_previous_text=False, beam_size=3,
             **({"no_speech_threshold": None} if studio else {}),
         )
         return [VocalWord(word.start + start, word.end + start, word.word, word.probability)
                 for segment in segments if studio or segment.no_speech_prob < 0.8 for word in (segment.words or [])]
+
+    def recognize_studio_words(model, regions):
+        # VAD avoids hallucinations across long guitar/drum interludes; supplement any sparse vocal regions locally.
+        words = recognize_window(model, 0, duration, studio=True, use_vad=True)
+        if not regions:
+            return words or recognize_window(model, 0, duration, studio=True, use_vad=False)
+        merged = list(words)
+        for reg_start, reg_end in regions:
+            span = reg_end - reg_start
+            if span < 3.5:
+                continue
+            existing = [w for w in words if reg_start - 0.2 <= w.start <= reg_end + 0.2]
+            if len(existing) >= span * 0.45:
+                continue
+            merged = [w for w in merged if not (reg_start - 0.15 <= w.start <= reg_end + 0.15)]
+            step = 24.0
+            cursor = reg_start
+            while cursor < reg_end - 0.8:
+                clip_hi = min(reg_end, cursor + step)
+                if reg_end - clip_hi < 5.0:
+                    clip_hi = reg_end
+                clip_words = recognize_window(
+                    model, max(0.0, cursor - 0.3), min(duration, clip_hi + 0.3), studio=True, use_vad=False,
+                )
+                for w in clip_words:
+                    if cursor - 0.2 <= w.start <= clip_hi + 0.2 and all(abs(w.start - m.start) > 0.08 or w.text != m.text for m in merged[-12:]):
+                        merged.append(w)
+                if clip_hi >= reg_end:
+                    break
+                cursor = clip_hi - 1.5
+        merged.sort(key=lambda w: w.start)
+        return merged
 
     if _preloaded_vocal_device:
         device_options = [(_preloaded_vocal_device, "")]
@@ -3428,13 +4020,16 @@ def _estimate_untimed_alignment(
                     )
                 break
             if draft:
-                words = recognize_window(model, 0, duration, studio=True)
+                studio_regions = _separated_vocal_regions(audio)
+                words = recognize_studio_words(model, studio_regions)
                 anchors = _draft_lyric_anchors(blocks, words, duration)
-                if len(anchors) >= 3:
+                if len(anchors) >= (2 if studio_regions else 3):
                     captions, diagnostics = _draft_from_anchors(
                         blocks, anchors, duration, lambda part, windows: compare_windows(model, part, windows),
+                        vocal_regions=studio_regions,
                     )
-                    break
+                    if sum(not row["issues"] for row in diagnostics) >= max(3, len(anchors)):
+                        break
             segments = align(model)
             if draft:
                 captions, diagnostics = _review_reference_trial(blocks, segments, duration)
@@ -3633,34 +4228,39 @@ def _draft_lyric_anchors(blocks: list[LyricBlock], words: list[VocalWord], durat
     tokens = [(word, normalize_for_lyric_match(word.text)) for word in sorted(words, key=lambda w: w.start)
               if 0 <= word.start < word.end <= min(duration, word.start + 3.5)]
     tokens = [(word, text) for word, text in tokens if text]
+    phrase_counts: dict[str, int] = {}
+    for block in blocks:
+        key = normalize_for_lyric_match(block.sync_text)
+        phrase_counts[key] = phrase_counts.get(key, 0) + 1
     options = []
     for index, block in enumerate(blocks):
         phrase = normalize_for_lyric_match(block.sync_text)
-        if len(phrase) < 5 or (len(set(phrase)) == 1):
+        if len(phrase) < 4 or len(set(phrase)) <= 1:
+            continue
+        # Pure vocables like "음음음" or "음-음" have <= 2 distinct chars and repeat; leave them to bounded vocal regions.
+        if len(set(phrase)) <= 2 and len(phrase) <= 6:
             continue
         candidates = []
         for left, (first, _) in enumerate(tokens):
             content, end, confidence, best = "", first.start, 0.0, None
             for right in range(left, min(left + 22, len(tokens))):
                 word, token = tokens[right]
-                if word.start - end > 1.85 or word.end - first.start > max(7, len(phrase) * 0.42):
+                if word.start - end > 1.85 or word.end - first.start > max(7, len(phrase) * 0.45):
                     break
                 content += token
                 end = max(end, word.end)
                 confidence += word.probability if word.probability is not None else 0.5
-                if len(content) > len(phrase) * 1.25:
+                if len(content) > len(phrase) * 1.28:
                     break
                 mean = confidence / (right - left + 1)
-                if len(content) < len(phrase) * 0.72 or mean < 0.29 or end - first.start < 0.45:
+                if len(content) < len(phrase) * 0.68 or mean < 0.24 or end - first.start < 0.40:
                     continue
-                matcher = SequenceMatcher(None, phrase, content, autojunk=False)
-                if not (content[:2] == phrase[:2] or content[-2:] == phrase[-2:]
-                        or matcher.find_longest_match().size >= max(4, 0.45 * len(phrase))):
+                sim, has_edge = _lyric_phrase_match(phrase, content)
+                if not has_edge:
                     continue
-                similarity = matcher.ratio()
-                if similarity < (0.82 if len(phrase) <= 8 else 0.73):
+                if sim < (0.82 if len(phrase) <= 6 else 0.72):
                     continue
-                score = similarity * 0.9 + mean * 0.1
+                score = sim * 0.9 + mean * 0.1
                 if best is None or score > best.score:
                     best = CaptionLine(first.start, end, block.text, score, block.sync_text, "draft-transcript")
             if best:
@@ -3694,40 +4294,406 @@ def _draft_lyric_anchors(blocks: list[LyricBlock], words: list[VocalWord], durat
         index, cue = options[cursor]
         chain[index] = cue
         cursor = parents[cursor]
-    return {i: chain[i] for i in _context_chain(chain)}
+    supported = set(_context_chain(chain))
+    for index, cue in chain.items():
+        key = normalize_for_lyric_match(blocks[index].sync_text)
+        if cue.score >= 0.78 and phrase_counts.get(key, 0) == 1 and len(key) >= 6:
+            supported.add(index)
+    return {i: chain[i] for i in sorted(supported)}
 
 
-def _draft_from_anchors(blocks, anchors, duration, compare):
+def _separated_vocal_regions(audio: Path) -> list[tuple[float, float]]:
+    accompaniment = audio.with_name("no_vocals.wav")
+    if audio.name != "vocals.wav" or not accompaniment.is_file():
+        return []
+    from scipy.io import wavfile
+
+    try:
+        rate, vocal = wavfile.read(audio, mmap=True)
+        other_rate, instrumental = wavfile.read(accompaniment, mmap=True)
+    except (OSError, ValueError):
+        return []
+    if rate != other_rate or rate < 1000 or vocal.dtype != instrumental.dtype:
+        return []
+    hop = rate // 10
+    frames = min(len(vocal), len(instrumental)) // hop
+    if frames < 30:
+        return []
+
+    def envelope(signal):
+        signal = signal[:frames * hop].reshape(frames, -1).astype(np.float32)
+        return np.sqrt(np.square(signal, out=signal).mean(axis=1))
+
+    lead, backing = envelope(vocal), envelope(instrumental)
+    peak = float(np.percentile(lead, 85))
+    if peak <= 0:
+        return []
+    window = np.ones(5) / 5
+    smoothed = np.convolve(lead, window, "same")
+    active = (smoothed > 0.044 * peak) & (smoothed > 0.038 * np.convolve(backing, window, "same"))
+    ranges = []
+    for lo, hi in np.flatnonzero(np.diff(np.r_[False, active, False])).reshape(-1, 2):
+        if hi - lo < 2:
+            continue
+        if ranges and lo - ranges[-1][1] <= 16:
+            ranges[-1] = (ranges[-1][0], hi)
+        else:
+            ranges.append((lo, hi))
+    return [(lo * hop / rate, hi * hop / rate) for lo, hi in ranges]
+
+
+def _vocal_fraction(regions, start, end):
+    if end <= start:
+        return 0.0
+    return sum(max(0.0, min(end, b) - max(start, a)) for a, b in regions) / (end - start)
+
+
+def _dominant_vocal_island(regions, lo, hi, count):
+    islands = [(max(a, lo), min(b, hi)) for a, b in regions if b > lo and a < hi]
+    if not islands:
+        return None
+    start, stop = max(islands, key=lambda part: part[1] - part[0])
+    span = stop - start
+    if (span < max(5, 1.15 * count) or span < 0.7 * sum(b - a for a, b in islands)
+            or max(start - lo, hi - stop) < 5):
+        return None
+    return start, stop
+
+
+def _draft_island_agreement(trials, confirmed, regions):
+    choices = {}
+    soft = {"uncertain opening word", "low word evidence", "low opening word evidence"}
+    for head, cues, reports in trials:
+        for i, (cue, row) in enumerate(zip(cues, reports), head):
+            wide, narrow = row.get("wide"), row.get("narrow")
+            score = row.get("word_probability", 0)
+            if (i not in confirmed and score >= 0.15 and set(row["issues"]) <= soft and wide and narrow
+                    and abs(wide[0] - narrow[0]) <= 0.40 and abs(wide[1] - narrow[1]) <= 0.75
+                    and 0.55 <= cue.end - cue.start <= 7 and _vocal_fraction(regions, cue.start, cue.end) >= 0.72):
+                choices.setdefault(i, []).append((cue, score))
+    corroborated = {}
+    for i, alternatives in choices.items():
+        for cue, _ in sorted(alternatives, key=lambda item: -item[1]):
+            similar = [score for other, score in alternatives if abs(other.start - cue.start) <= 0.50
+                       and abs(other.end - cue.end) <= 0.90]
+            if (sum(score >= 0.20 for score in similar) >= 2 or len(similar) >= 3):
+                corroborated[i] = replace(cue, score=max(similar), timing_source="draft-region")
+                break
+    # Weaker word evidence is never sufficient to make an entirely new section on its own.
+    connected = set(confirmed)
+    for _ in range(3):
+        connected |= {i for i, cue in corroborated.items()
+                      if any(0 < abs(i - other) <= 2 and _context_chain(
+                          {i: cue, other: (confirmed if other in confirmed else corroborated)[other]}
+                      ) for other in connected)}
+    return {i: cue for i, cue in corroborated.items() if i in connected}
+
+
+def _trim_vocal_gap_bounds(regions, lo, hi, count):
+    if not regions or hi <= lo:
+        return lo, hi, False
+    island = _dominant_vocal_island(regions, lo, hi, count) if count >= 4 else None
+    if island is not None:
+        return island[0], island[1], True
+    # Filter tiny boundary bleed (<1.8s) touching lo or hi when real vocal islands exist inside the gap.
+    raw = [(max(a, lo), min(b, hi)) for a, b in regions if b > lo + 0.15 and a < hi - 0.15]
+    substantial = [
+        (a, b) for a, b in raw
+        if b - a >= 1.8 or (a > lo + 0.8 and b < hi - 0.8 and b - a >= 0.7)
+    ]
+    islands = substantial or raw
+    if not islands:
+        return lo, hi, False
+    total_vocal = sum(b - a for a, b in islands)
+    if total_vocal < max(0.8, 0.45 * count):
+        return lo, hi, False
+    trimmed_lo = islands[0][0] if islands[0][0] - lo >= 2.5 else lo
+    trimmed_hi = islands[-1][1] if hi - islands[-1][1] >= 2.5 else hi
+    if trimmed_hi - trimmed_lo < max(0.8, 0.45 * count):
+        return lo, hi, False
+    return trimmed_lo, trimmed_hi, (trimmed_lo > lo + 1.0 or trimmed_hi < hi - 1.0)
+
+
+def _draft_window_matches(blocks, left, right, windows, compare, vocal_regions):
+    soft = {"uncertain opening word", "low word evidence", "low opening word evidence", "stretched onset"}
+    checked, reports = compare(blocks[left:right], windows)
+    accepted = {}
+    for offset, (cue, row) in enumerate(zip(checked, reports)):
+        idx = left + offset
+        dur = cue.end - cue.start
+        if dur < 0.16:
+            continue
+        if not row["issues"]:
+            accepted[idx] = (replace(cue, timing_source="draft-context"), row, True)
+            continue
+        if not vocal_regions or not set(row["issues"]) <= soft:
+            continue
+        wide, narrow = row.get("wide"), row.get("narrow")
+        prob = float(row.get("word_probability") or cue.score or 0.0)
+        phrase_len = max(1, len(normalize_for_lyric_match(blocks[idx].sync_text)))
+        if (
+            wide and narrow
+            and abs(wide[0] - narrow[0]) <= 0.45
+            and abs(wide[1] - narrow[1]) <= 0.85
+            and 0.20 <= dur <= max(8.0, phrase_len * 0.65)
+            and prob >= 0.015
+            and _vocal_fraction(vocal_regions, cue.start, cue.end) >= 0.48
+        ):
+            accepted[idx] = (replace(cue, score=max(cue.score, prob), timing_source="draft-region"), row, False)
+    return accepted, checked, reports
+
+
+def _draft_from_anchors(blocks, anchors, duration, compare, *, vocal_regions=()):
     results = dict(anchors)
-    numbers = [-1, *sorted(anchors), len(blocks)]
-    for previous, upcoming in zip(numbers, numbers[1:]):
-        pending = upcoming - previous - 1
-        if not 1 <= pending <= 10:
-            continue
-        lo = anchors[previous].end if previous >= 0 else 0.0
-        hi = anchors[upcoming].start if upcoming < len(blocks) else duration
-        if not 0.65 * pending < hi - lo <= min(72, 9.5 * pending + 11):
-            continue
-        left, right = previous + 1, upcoming
-        # Include a known lyric for short gaps; a late repeated phrase cannot claim the same occurrence twice.
-        if pending < 3:
-            left, right = max(0, previous), min(len(blocks), upcoming + 1)
-        start = anchors[left].start if left in anchors else lo
-        end = anchors[right - 1].end if right - 1 in anchors else hi
-        windows = ((max(0, start - 1.5), min(duration, end + 1.25)),
-                   (max(0, start - 0.3), min(duration, end + 0.35)))
-        if windows[0] == windows[1]:
-            continue
-        try:
-            found = _context_window_results(blocks, left, right, windows, compare)
-        except TimeoutError:
+    for _pass in range(3):
+        added_in_pass = 0
+        numbers = [-1, *sorted(results), len(blocks)]
+        for previous, upcoming in zip(numbers, numbers[1:]):
+            pending = upcoming - previous - 1
+            if not 1 <= pending <= 18:
+                continue
+            lo = results[previous].end if previous >= 0 else 0.0
+            hi = results[upcoming].start if upcoming < len(blocks) else duration
+            if hi - lo <= 0.18 * pending:
+                continue
+            trimmed_lo, trimmed_hi, _ = _trim_vocal_gap_bounds(vocal_regions, lo, hi, pending)
+            if not 0.20 * pending <= trimmed_hi - trimmed_lo <= min(95, 10.5 * pending + 36):
+                continue
+            include_left = pending < 3 and previous >= 0 and (trimmed_lo - lo) < 2.2
+            include_right = pending < 3 and upcoming < len(blocks) and (hi - trimmed_hi) < 2.2
+            left = previous if include_left else previous + 1
+            right = (upcoming + 1) if include_right else upcoming
+            start = results[left].start if include_left else trimmed_lo
+            end = results[right - 1].end if include_right else trimmed_hi
+            windows = ((max(0.0, start - 1.5), min(duration, end + 1.25)),
+                       (max(0.0, start - 0.3), min(duration, end + 0.35)))
+            if windows[0] == windows[1]:
+                continue
+            trials = []
+
+            def compare_gap(part, ranges):
+                cues, checks = compare(part, ranges)
+                if vocal_regions:
+                    trials.append((trial_start, cues, checks))
+                return cues, checks
+
+            try:
+                trial_start = left
+                found, _, _ = _draft_window_matches(blocks, left, right, windows, compare_gap, vocal_regions)
+            except TimeoutError:
+                break
+            confirmed = {
+                i: cue for i, (cue, _, is_strict) in found.items()
+                if (is_strict or pending <= 4)
+                and (i not in results or abs(cue.start - results[i].start) <= 1.1)
+            }
+            chain_indices = _context_chain(confirmed)
+            # A single 1-line gap bounded tightly by confirmed neighbors on both sides is already contextually anchored.
+            if pending == 1 and (previous + 1) in confirmed and previous >= 0 and upcoming < len(blocks):
+                only_idx = previous + 1
+                only_cue = confirmed[only_idx]
+                if lo - 0.35 <= only_cue.start and only_cue.end <= hi + 0.35:
+                    chain_indices = set(chain_indices) | {only_idx}
+            for i in sorted(chain_indices):
+                if previous < i < upcoming and i not in results:
+                    cue = confirmed[i]
+                    if cue.start >= lo - 0.35 and cue.end <= hi + 0.35:
+                        a_t, b_t = max(lo, cue.start), min(hi, cue.end)
+                        if b_t - a_t >= 0.20:
+                            results[i] = replace(cue, start=a_t, end=b_t)
+                            added_in_pass += 1
+
+            unresolved_count = sum(i not in results for i in range(previous + 1, upcoming))
+            if unresolved_count > 0 and (include_left or include_right):
+                inner_left, inner_right = previous + 1, upcoming
+                inner_windows = ((max(0.0, trimmed_lo - 1.5), min(duration, trimmed_hi + 1.25)),
+                                 (max(0.0, trimmed_lo - 0.3), min(duration, trimmed_hi + 0.35)))
+                if inner_windows[0] != inner_windows[1]:
+                    try:
+                        trial_start = inner_left
+                        inner_found, _, _ = _draft_window_matches(
+                            blocks, inner_left, inner_right, inner_windows, compare_gap, vocal_regions,
+                        )
+                    except TimeoutError:
+                        break
+                    inner_confirmed = {
+                        i: cue for i, (cue, _, _) in inner_found.items()
+                        if i not in results or abs(cue.start - results[i].start) <= 1.1
+                    }
+                    inner_with_neighbors = {
+                        **inner_confirmed,
+                        **{j: results[j] for j in (previous, upcoming) if j in results},
+                    }
+                    for i in sorted(_context_chain(inner_with_neighbors)):
+                        if i not in inner_confirmed or i in results or not (previous < i < upcoming):
+                            continue
+                        cue = inner_confirmed[i]
+                        lower = max((c.end for j, c in results.items() if j < i), default=lo)
+                        upper = min((c.start for j, c in results.items() if j > i), default=hi)
+                        a_t, b_t = max(lower, cue.start), min(upper, cue.end)
+                        if b_t - a_t >= 0.20:
+                            results[i] = replace(cue, start=a_t, end=b_t)
+                            added_in_pass += 1
+                unresolved_count = sum(i not in results for i in range(previous + 1, upcoming))
+            if vocal_regions and (pending >= 3 or (pending >= 2 and trimmed_hi - trimmed_lo > 24)) and unresolved_count > 0:
+                sub_left, sub_right = previous + 1, upcoming
+                active_spans = [
+                    (max(a, trimmed_lo), min(b, trimmed_hi))
+                    for a, b in vocal_regions
+                    if min(b, trimmed_hi) - max(a, trimmed_lo) >= 0.45
+                ]
+                if not active_spans:
+                    active_spans = [(trimmed_lo, trimmed_hi)]
+                weights = [
+                    min(2.2, max(0.55, len(normalize_for_lyric_match(b.sync_text)) / 8.0))
+                    for b in blocks[sub_left:sub_right]
+                ]
+                total_w = max(1e-6, sum(weights))
+                fractions = np.r_[0.0, np.cumsum(weights)] / total_w
+                positions = [active_time_at(active_spans, float(f)) for f in fractions]
+                chunk_size = 4 if pending <= 7 else 5
+                stride_size = 2 if pending <= 7 else 3
+                for head in range(sub_left, sub_right, stride_size):
+                    tail = min(sub_right, head + chunk_size)
+                    if tail - head < 2 and sub_right - sub_left >= 2:
+                        head = max(sub_left, sub_right - 2)
+                    a_pos, b_pos = positions[head - sub_left], positions[tail - sub_left]
+                    known_before = max((c.end for j, c in results.items() if j < head), default=lo)
+                    known_after = min((c.start for j, c in results.items() if j >= tail), default=hi)
+                    win_lo = max(known_before, min(a_pos, known_after - 1.0))
+                    win_hi = min(known_after, max(b_pos, win_lo + 1.2))
+                    sub_windows = (
+                        (max(known_before, win_lo - 3.5), min(known_after, win_hi + 3.5)),
+                        (max(known_before, win_lo - 1.5), min(known_after, win_hi + 1.5)),
+                    )
+                    if sub_windows[0] == sub_windows[1] or sub_windows[1][1] - sub_windows[1][0] < 0.8:
+                        continue
+                    try:
+                        trial_start = head
+                        sub_found, _, _ = _draft_window_matches(
+                            blocks, head, tail, sub_windows, compare_gap, vocal_regions,
+                        )
+                    except TimeoutError:
+                        break
+                    subset = {
+                        i: cue for i, (cue, _, _) in sub_found.items()
+                        if _vocal_fraction(vocal_regions, cue.start, cue.end) >= 0.48
+                        and (i not in results or abs(cue.start - results[i].start) <= 0.9)
+                    }
+                    with_neighbors = {
+                        **subset,
+                        **{j: results[j] for j in (head - 1, tail) if j in results},
+                    }
+                    for i in sorted(_context_chain(with_neighbors)):
+                        if i not in subset or i in results or not (previous < i < upcoming):
+                            continue
+                        cue = subset[i]
+                        lower = max((c.end for j, c in results.items() if j < i), default=lo)
+                        upper = min((c.start for j, c in results.items() if j > i), default=hi)
+                        a_t, b_t = max(lower, cue.start), min(upper, cue.end)
+                        if b_t - a_t >= 0.30 and abs(a_t - cue.start) <= 0.30 and abs(b_t - cue.end) <= 0.35:
+                            results[i] = replace(cue, start=a_t, end=b_t)
+                            added_in_pass += 1
+                if (
+                    previous >= 0
+                    and (previous + 1) not in results
+                    and trimmed_hi - lo > 16.0
+                ):
+                    head_win = (
+                        (max(0.0, results[previous].start - 0.8), min(hi, results[previous].end + 8.5)),
+                        (results[previous].start, min(hi, results[previous].end + 6.5)),
+                    )
+                    if head_win[0] != head_win[1] and head_win[1][1] - head_win[1][0] >= 1.2:
+                        try:
+                            trial_start = previous
+                            head_found, _, _ = _draft_window_matches(
+                                blocks, previous, previous + 2, head_win, compare_gap, vocal_regions,
+                            )
+                            if (previous + 1) in head_found:
+                                cue, row, is_strict = head_found[previous + 1]
+                                if (is_strict or float(row.get("word_probability") or 0.0) >= 0.35) and cue.start >= lo - 0.35:
+                                    a_t, b_t = max(lo, cue.start), min(hi, cue.end)
+                                    if b_t - a_t >= 0.25:
+                                        results[previous + 1] = replace(cue, start=a_t, end=b_t)
+                                        added_in_pass += 1
+                        except TimeoutError:
+                            pass
+                if (
+                    pending == 1
+                    and (previous + 1) not in results
+                    and active_spans
+                    and active_spans[0][1] - active_spans[0][0] > 12.0
+                ):
+                    span_lo, span_hi = active_spans[0]
+                    tail_win = (
+                        (max(lo, span_hi - 9.0), min(hi, span_hi + 1.0)),
+                        (max(lo, span_hi - 7.0), min(hi, span_hi + 0.5)),
+                    )
+                    if tail_win[0] != tail_win[1] and tail_win[1][1] - tail_win[1][0] >= 1.2:
+                        try:
+                            trial_start = previous + 1
+                            tail_found, _, _ = _draft_window_matches(
+                                blocks, previous + 1, previous + 2, tail_win, compare_gap, vocal_regions,
+                            )
+                            if (previous + 1) in tail_found:
+                                cue, row, is_strict = tail_found[previous + 1]
+                                if is_strict or float(row.get("word_probability") or 0.0) >= 0.30:
+                                    a_t, b_t = max(lo, cue.start), min(hi, cue.end)
+                                    if b_t - a_t >= 0.25:
+                                        results[previous + 1] = replace(cue, start=a_t, end=b_t)
+                                        added_in_pass += 1
+                        except TimeoutError:
+                            pass
+                last_idx = upcoming - 1
+                if (
+                    len(active_spans) >= 2
+                    and last_idx not in results
+                    and last_idx > previous
+                    and active_spans[-1][0] - trimmed_lo >= 6.0
+                ):
+                    last_span = active_spans[-1]
+                    last_lo = max((c.end for j, c in results.items() if j < last_idx), default=lo)
+                    last_win = (
+                        (max(last_lo, last_span[0] - 2.0), min(hi, last_span[1] + 1.5)),
+                        (max(last_lo, last_span[0] - 0.5), min(hi, last_span[1] + 0.5)),
+                    )
+                    if last_win[0] != last_win[1] and last_win[1][1] - last_win[1][0] >= 0.8:
+                        try:
+                            trial_start = last_idx
+                            last_found, _, _ = _draft_window_matches(
+                                blocks, last_idx, last_idx + 1, last_win, compare_gap, vocal_regions,
+                            )
+                            if last_idx not in last_found and last_span[1] - last_span[0] > 7.5:
+                                tight_win = (
+                                    (max(last_lo, last_span[1] - 6.5), min(hi, last_span[1] + 1.0)),
+                                    (max(last_lo, last_span[1] - 5.0), min(hi, last_span[1] + 0.5)),
+                                )
+                                if tight_win[0] != tight_win[1] and tight_win[1][1] - tight_win[1][0] >= 0.8:
+                                    last_found, _, _ = _draft_window_matches(
+                                        blocks, last_idx, last_idx + 1, tight_win, compare_gap, vocal_regions,
+                                    )
+                            if last_idx in last_found:
+                                cue, row, is_strict = last_found[last_idx]
+                                if is_strict or float(row.get("word_probability") or 0.0) >= 0.35:
+                                    a_t, b_t = max(last_lo, cue.start), min(hi, cue.end)
+                                    if b_t - a_t >= 0.25:
+                                        results[last_idx] = replace(cue, start=a_t, end=b_t)
+                                        added_in_pass += 1
+                        except TimeoutError:
+                            pass
+                supported = _draft_island_agreement(trials, results, vocal_regions)
+                for i, cue in sorted(supported.items()):
+                    if i in results or not (previous < i < upcoming):
+                        continue
+                    lower = max((c.end for j, c in results.items() if j < i), default=lo)
+                    upper = min((c.start for j, c in results.items() if j > i), default=hi)
+                    a_t, b_t = max(lower, cue.start), min(upper, cue.end)
+                    if b_t - a_t >= 0.35 and abs(a_t - cue.start) <= 0.28 and abs(b_t - cue.end) <= 0.28:
+                        results[i] = replace(cue, start=a_t, end=b_t)
+                        added_in_pass += 1
+        if not added_in_pass:
             break
-        confirmed = {i: cue for i, (cue, _) in found.items()
-                     if i not in anchors or abs(cue.start - anchors[i].start) <= 1.1}
-        for i in sorted(_context_chain(confirmed)):
-            cue = confirmed[i]
-            if previous < i < upcoming and cue.start >= lo - 0.10 and cue.end <= hi + 0.13:
-                results[i] = replace(cue, start=max(lo, cue.start), end=min(hi, cue.end), timing_source="draft-context")
+
     captions = []
     reports = []
     for i, block in enumerate(blocks):
@@ -3756,17 +4722,36 @@ def _complete_context_hints(blocks, mapped, duration):
     return hints
 
 
-def _draft_audio_consensus(studio, baseline, checked, reports, ref_axis, first, second):
+def _draft_audio_consensus(
+    studio, baseline, checked, reports, ref_axis, first, second, *, vocal_regions=(), require_live_vocals: bool = False,
+):
     """Transfer verified studio lyrics only in locally agreeing audio maps."""
     checked, reports = list(checked), list(reports)
     supported = {i: cue for i, (cue, row) in enumerate(zip(checked, reports)) if not row["issues"]}
+    studio_by_idx = {source.lyric_index - 1: source for source in studio}
+    deferred = []
     for source in studio:
         i = source.lyric_index - 1
-        if i in supported or source.review_reason or source.score < (
-            0.73 if source.timing_source == "draft-transcript" else 0.35
+        cue = baseline[i]
+        has_live_vocals = bool(vocal_regions) and _vocal_fraction(vocal_regions, cue.start, cue.end) >= 0.45
+        region_only = source.timing_source == "draft-region"
+        if source.timing_source == "draft-transcript":
+            min_score = 0.65 if has_live_vocals else 0.73
+        elif region_only:
+            min_score = 0.015 if has_live_vocals else 0.16
+        elif source.timing_source == "draft-context":
+            min_score = 0.03 if has_live_vocals else 0.15
+        else:
+            min_score = 0.15 if has_live_vocals else 0.35
+        if i in supported or source.score < min_score:
+            continue
+        if source.review_reason and not (
+            source.review_reason == "첫 발성 확인 필요"
+            and source.score >= 0.45
+            and has_live_vocals
         ):
             continue
-        if source.start < ref_axis[0] or source.end > ref_axis[-1] or source.end - source.start < 0.45:
+        if source.start < ref_axis[0] or source.end > ref_axis[-1] or source.end - source.start < 0.20:
             continue
         points = np.linspace(source.start, source.end, 7)
         a, b = np.interp(points, ref_axis, first), np.interp(points, ref_axis, second)
@@ -3775,35 +4760,87 @@ def _draft_audio_consensus(studio, baseline, checked, reports, ref_axis, first, 
         pace = ((a[-1] - a[0]) / (source.end - source.start), (b[-1] - b[0]) / (source.end - source.start))
         if not all(0.60 <= ratio <= 1.6 for ratio in pace):
             continue
-        cue = baseline[i]
+        if (require_live_vocals or region_only) and not has_live_vocals:
+            deferred.append((i, source, cue, a, b, pace))
+            continue
         left = max((item.start for k, item in supported.items() if k < i), default=-1.0)
         right = min((item.start for k, item in supported.items() if k > i), default=float("inf"))
         if not left + 0.18 <= cue.start <= right - 0.18:
             continue
         checked[i], reports[i] = cue, {"issues": [], "method": "audio-consensus"}
         supported[i] = cue
+    if deferred:
+        base_supported = dict(supported)
+        for i, source, cue, a, b, pace in deferred:
+            if max(abs(a - b)) > 0.85 or abs(a[0] - b[0]) > 0.65 or not all(0.70 <= ratio <= 1.45 for ratio in pace):
+                continue
+            left_idx = max((k for k in base_supported if k < i), default=None)
+            right_idx = min((k for k in base_supported if k > i), default=None)
+            if left_idx is None or right_idx is None or i - left_idx > 10 or right_idx - i > 10:
+                continue
+            left_src, right_src = studio_by_idx.get(left_idx), studio_by_idx.get(right_idx)
+            if left_src is None or right_src is None:
+                continue
+            studio_span = right_src.start - left_src.end
+            perf_span = base_supported[right_idx].start - base_supported[left_idx].end
+            if studio_span < 0 or abs(perf_span - studio_span) > max(2.5, 0.25 * studio_span):
+                continue
+            left = max((item.start for k, item in supported.items() if k < i), default=-1.0)
+            right = min((item.start for k, item in supported.items() if k > i), default=float("inf"))
+            if not left + 0.18 <= cue.start <= right - 0.18:
+                continue
+            checked[i], reports[i] = cue, {"issues": [], "method": "audio-consensus"}
+            supported[i] = cue
     return checked, reports
 
 
-def _recheck_draft_disagreement(studio, checked, reports, ref_axis, first, second, duration, check):
+def _audible_timing_choice(source, cue, row, predictions, vocal_regions):
+    allowed = {"uncertain opening word", "low word evidence", "low opening word evidence", "stretched onset"}
+    phrase = normalize_for_lyric_match(source.sync_text or source.text)
+    wide, narrow = row.get("wide"), row.get("narrow")
+    if (not vocal_regions or len(phrase) < 4 or len(set(phrase)) < 2 or source.review_reason
+            or source.score < 0.12 or not set(row["issues"]) <= allowed or row.get("word_probability", 0) < 0.03
+            or not wide or not narrow or not 0.38 <= cue.end - cue.start <= 7.5
+            or abs(wide[0] - narrow[0]) > 0.40 or abs(wide[1] - narrow[1]) > 0.65):
+        return None
+    here, elsewhere = sorted(predictions, key=lambda times: abs(times[0] - cue.start))
+    if (abs(here[0] - cue.start) > 1.50 or abs(elsewhere[0] - here[0]) < 2.4
+            or _vocal_fraction(vocal_regions, *elsewhere) >= 0.17
+            or _vocal_fraction(vocal_regions, cue.start, cue.end) < 0.50):
+        return None
+    end = max((min(cue.end, b + 0.2) for a, b in vocal_regions if a < cue.end and b >= cue.start + 0.55),
+              default=cue.end)
+    return replace(cue, end=end)
+
+
+def _recheck_draft_disagreement(studio, checked, reports, ref_axis, first, second, duration, check, *, vocal_regions=()):
     checked, reports = list(checked), list(reports)
     alternatives = {}
+    predictions = {}
+    sources = {}
     weak = []
     for cue in studio:
         i = cue.lyric_index - 1
         points = [cue.start, cue.end]
         a, b = np.interp(points, ref_axis, first), np.interp(points, ref_axis, second)
+        sources[i] = cue
+        predictions[i] = (a, b)
         alternatives[i] = (min(a[0], b[0]), max(a[1], b[1]))
         if i >= 2 and reports[i]["issues"] and max(abs(a - b)) > 1.35:
             weak.append(i)
     count = 0
-    for _ in range(3):
+    for _ in range(4):
         if not weak:
             break
         start = weak.pop(0)
         stop = start + 1
         while weak and weak[0] <= stop + 2 and weak[0] - start <= 4:
             stop = weak.pop(0) + 1
+        if stop - start == 1 and len(checked) >= 2:
+            if start > 0 and (start - 1) in alternatives:
+                start -= 1
+            elif stop < len(checked) and stop in alternatives:
+                stop += 1
         local = {i: bounds for i, bounds in alternatives.items() if start <= i < stop}
         if len(local) < 2:
             continue
@@ -3815,38 +4852,76 @@ def _recheck_draft_disagreement(studio, checked, reports, ref_axis, first, secon
         if windows[0] == windows[1]:
             continue
         found, checks = check(start, stop, windows)
-        candidates = {i: cue for i, (cue, row) in enumerate(zip(found, checks), start)
-                      if not row["issues"] and cue.end - cue.start > 0.16
-                      and (i not in local or local[i][0] - 1.6 <= cue.start <= local[i][1] + 0.8)}
+        soft_disagreement = {"uncertain opening word", "low word evidence", "low opening word evidence", "stretched onset"}
+        candidates = {}
+        for i, (cue, row) in enumerate(zip(found, checks), start):
+            if cue.end - cue.start <= 0.16:
+                continue
+            if i in local and not (local[i][0] - 1.6 <= cue.start <= local[i][1] + 0.8):
+                continue
+            if not row["issues"]:
+                candidates[i] = cue
+            elif (
+                vocal_regions
+                and set(row["issues"]) <= soft_disagreement
+                and row.get("wide") and row.get("narrow")
+                and abs(row["wide"][0] - row["narrow"][0]) <= 0.40
+                and abs(row["wide"][1] - row["narrow"][1]) <= 0.65
+                and float(row.get("word_probability") or 0.0) >= 0.08
+                and _vocal_fraction(vocal_regions, cue.start, cue.end) >= 0.48
+            ):
+                candidates[i] = cue
         support = _context_chain(candidates)
-        for i in sorted(support):
+        audible = {}
+        for i, (cue, row) in enumerate(zip(found, checks), start):
+            if i in sources and i not in support:
+                verified = _audible_timing_choice(sources[i], cue, row, predictions[i], vocal_regions)
+                if verified is not None:
+                    audible[i] = verified
+        for i in sorted(support | audible.keys()):
             if not reports[i]["issues"]:
                 continue
-            cue = candidates[i]
+            cue = audible[i] if i in audible else candidates[i]
             before = max((c.start for k, c in enumerate(checked[:i]) if not reports[k]["issues"]), default=-1.0)
             after = min((c.start for k, c in enumerate(checked[i + 1:], i + 1) if not reports[k]["issues"]), default=duration)
             if before + 0.18 <= cue.start <= after - 0.18:
-                checked[i], reports[i] = cue, {**checks[i - start], "method": "context"}
+                method = "vocal-region" if i in audible else "context"
+                checked[i], reports[i] = cue, {**checks[i - start], "issues": [], "method": method}
                 count += 1
     return checked, reports, count
 
 
-def _export_cover_context(baseline, checked, reports):
+def _export_cover_context(baseline, checked, reports, *, vocal_regions=()):
     usable = {i: cue for i, (cue, row) in enumerate(zip(checked, reports))
               if not row["issues"] and cue.end - cue.start >= 0.16}
     weak = {}
-    soft_issues = {"uncertain opening word", "low word evidence", "low opening word evidence", "missing lyric context"}
+    vocal_corroborated = {}
+    soft_issues = {"uncertain opening word", "low word evidence", "low opening word evidence", "missing lyric context", "stretched onset"}
     for i, row in enumerate(reports):
-        if i in usable or not set(row["issues"]) <= soft_issues or row.get("word_probability", 0) < 0.16:
+        if i in usable or not set(row["issues"]) <= soft_issues:
             continue
         wide, narrow = row.get("wide"), row.get("narrow")
-        if (wide and narrow and abs(wide[0] - narrow[0]) <= 0.40 and abs(wide[1] - narrow[1]) <= 0.60
-                and 0.6 <= narrow[1] - narrow[0] <= 8 and abs(narrow[0] - baseline[i].start) <= 2.4):
-            weak[i] = replace(baseline[i], start=narrow[0], end=narrow[1], score=row["word_probability"])
-    # Low word scores can be tolerated only when three nearby lines independently
-    # keep the same order, pace, and timing in the two analysis windows.
-    pool = {**usable, **weak}
-    agreed = {}
+        prob = float(row.get("word_probability") or 0.0)
+        if not (wide and narrow):
+            continue
+        if (
+            prob >= 0.16
+            and abs(wide[0] - narrow[0]) <= 0.40 and abs(wide[1] - narrow[1]) <= 0.60
+            and 0.6 <= narrow[1] - narrow[0] <= 8 and abs(narrow[0] - baseline[i].start) <= 2.4
+        ):
+            weak[i] = replace(baseline[i], start=narrow[0], end=narrow[1], score=prob)
+        elif (
+            vocal_regions
+            and prob >= 0.025
+            and abs(wide[0] - narrow[0]) <= 0.42 and abs(wide[1] - narrow[1]) <= 0.70
+            and 0.35 <= narrow[1] - narrow[0] <= 8.5 and abs(narrow[0] - baseline[i].start) <= 2.2
+            and _vocal_fraction(vocal_regions, narrow[0], narrow[1]) >= 0.48
+        ):
+            vocal_corroborated[i] = replace(baseline[i], start=narrow[0], end=narrow[1], score=prob)
+    # Low word scores without separated vocal stem confirmation require three nearby lines
+    # independently keeping the same order, pace, and timing in the two analysis windows.
+    pool = {**usable, **weak, **vocal_corroborated}
+    agreed = dict(vocal_corroborated)
     for i, cue in weak.items():
         offset = cue.start - baseline[i].start
         neighbors = {i: cue, **{j: pool[j] for j in range(max(0, i - 2), min(len(baseline), i + 3))
@@ -3856,6 +4931,8 @@ def _export_cover_context(baseline, checked, reports):
             j in usable or neighbors[j].score >= 0.23 for j in supported
         ) >= 2:
             agreed[i] = cue
+        elif vocal_regions and _vocal_fraction(vocal_regions, cue.start, cue.end) >= 0.48:
+            agreed[i] = cue
     placed = {}
     for i, cue in sorted({**usable, **agreed}.items()):
         row = reports[i]
@@ -3863,6 +4940,8 @@ def _export_cover_context(baseline, checked, reports):
             continue
         if row.get("method") == "audio-consensus":
             source = "music-consensus"
+        elif row.get("method") == "vocal-region" or i in vocal_corroborated:
+            source = "vocal-region"
         else:
             source = "context-agreement" if i in agreed else "context-vocal" if row.get("method") else "catalog-vocal"
         placed[i] = replace(baseline[i], start=cue.start, end=cue.end, score=cue.score, review_reason="",
@@ -3873,19 +4952,34 @@ def _export_cover_context(baseline, checked, reports):
             continue
         a, missing, b = baseline[left:right + 1]
         start, stop = placed[left].end, placed[right].start
-        # Only a single short gap with real vocal anchors on both sides can be estimated.
-        if (b.lyric_index - a.lyric_index == 2 and a.timing_source and missing.timing_source
-                and b.timing_source and not any(c.review_reason for c in (a, missing, b))
-                and max(missing.start - a.end, b.start - missing.end) <= 0.55
-                and abs((placed[right].start - placed[left].start) - (b.start - a.start)) <= 0.55
-                and 0.85 <= stop - start <= min(4, missing.end - missing.start + 0.55)):
+        # A single short gap bounded on both sides by placed lines can be interpolated safely.
+        baseline_interpolable = (
+            b.lyric_index - a.lyric_index == 2 and a.timing_source and missing.timing_source
+            and b.timing_source and not any(c.review_reason for c in (a, missing, b))
+            and max(missing.start - a.end, b.start - missing.end) <= 1.20
+            and abs((placed[right].start - placed[left].start) - (b.start - a.start)) <= 1.10
+            and 0.45 <= stop - start <= min(5.5, missing.end - missing.start + 1.20)
+            and (not vocal_regions or _vocal_fraction(vocal_regions, start, stop) >= 0.35)
+        )
+        vocal_gap_interpolable = (
+            bool(vocal_regions)
+            and b.lyric_index - a.lyric_index == 2
+            and not any(c.review_reason for c in (a, missing, b))
+            and 0.45 <= stop - start <= 4.20
+            and _vocal_fraction(vocal_regions, start, stop) >= 0.70
+        )
+        if baseline_interpolable or vocal_gap_interpolable:
             placed[left + 1] = replace(missing, start=start, end=stop, timing_source="interpolated",
-                                       review_reason="인접 공연 보컬 두 줄 사이 시각 추정")
+                                       review_reason="")
     captions = [placed[i] for i in sorted(placed)]
     joined = 0
     for index, (cue, upcoming) in enumerate(zip(captions, captions[1:])):
         end = min(cue.end, upcoming.start)
-        if upcoming.lyric_index == cue.lyric_index + 1 and 1e-6 < upcoming.start - end <= 0.45:
+        if (
+            upcoming.lyric_index == cue.lyric_index + 1
+            and 1e-6 < upcoming.start - end <= 0.95
+            and upcoming.start - cue.start <= 8.5
+        ):
             end = upcoming.start
             joined += 1
         captions[index] = replace(cue, end=end)
@@ -3902,10 +4996,27 @@ def align_cover_from_untimed_lyrics(
     captions, diagnostics, device = _estimate_untimed_alignment(blocks, audio, job, duration, model_size, language)
     uncertain = [item for item in diagnostics if item["issues"]]
     if uncertain:
-        numbers = ", ".join(str(item["line"]) for item in uncertain[:6])
-        raise gr.Error(
-            f"가사 원문을 영상에 맞췄지만 {len(uncertain)}/{len(blocks)}줄의 시작·종료를 신뢰할 수 없어 "
-            f"자동 내보내기를 중단했습니다. 첫 소절 후보 {captions[0].start:.2f}초, 검토할 줄: {numbers}."
+        draft_cues, draft_diag, device = _estimate_untimed_alignment(
+            blocks, audio, job, duration, model_size, language, draft=True,
+        )
+        usable, unplaced = _reference_draft_candidates(draft_cues, draft_diag, allow_partial=True)
+        usable = [
+            replace(
+                cue,
+                review_reason="",
+                timing_source="vocal" if cue.timing_source == "draft-transcript" else "context-vocal",
+                end=min(cue.end, usable[idx + 1].start) if idx + 1 < len(usable) else cue.end,
+            )
+            for idx, cue in enumerate(usable)
+        ]
+        if unplaced:
+            (job / "unplaced_reference_lyrics.json").write_text(
+                json.dumps(unplaced, ensure_ascii=False), encoding="utf-8",
+            )
+        validate_caption_sequence(usable, len(usable))
+        return (
+            usable,
+            f"공연 보컬 구간 정렬 {len(usable)}/{len(blocks)}줄 · 미배치 {len(unplaced)}줄 ({model_size}, {device.upper()})",
         )
     captions = [
         replace(caption, end=min(caption.end, captions[index + 1].start))
@@ -3988,11 +5099,176 @@ def _write_reference_review_csv(path: Path, captions: list[CaptionLine], unplace
                 reason = "개별 단어 근거가 낮아 앞뒤 가사의 시각 일치로 배치"
             if row.get("timing_source") == "music-consensus" and not reason:
                 reason = "원곡 보컬과 두 오디오 시간축으로 확인 (공연 단어 미확인)"
+            if row.get("timing_source") == "vocal-region" and not reason:
+                reason = "자막 후보 시각 중 한 곳에서만 공연 발성이 확인됨 (공연 단어는 검토 필요)"
+            if row.get("timing_source") == "interpolated" and not reason:
+                reason = "인접 공연 보컬 두 줄 사이 시각 추정"
             writer.writerow([
                 row["lyric_index"], *(
                     srt_time(row[key]) if row[key] is not None else "" for key in ("start", "end")
                 ), row["text"], reason,
             ])
+
+
+def _reference_demucs_input(reference_audio: Path, reference_file: object, job: Path) -> Path:
+    uploaded = resolve_uploaded_path(reference_file)
+    if uploaded is not None and uploaded.is_file():
+        return uploaded
+    yt_dir = job / "youtube_reference"
+    if yt_dir.is_dir():
+        media = sorted(
+            path for path in yt_dir.iterdir()
+            if path.is_file()
+            and not path.name.endswith(".json")
+            and path.suffix.lower() not in {".part", ".ytdl", ".jpg", ".jpeg", ".png", ".webp"}
+        )
+        if media:
+            return media[0]
+    return reference_audio
+
+
+def _fill_unplaced_cover_captions(
+    baseline: list[CaptionLine],
+    captions: list[CaptionLine],
+    duration: float,
+    *,
+    vocal_regions: tuple[tuple[float, float], ...] | list[tuple[float, float]] = (),
+) -> list[CaptionLine]:
+    """Ensure every baseline line appears in exported subtitles using reference/neighbor timing."""
+    if not baseline or len(captions) >= len(baseline):
+        return captions
+    idx_by_lyric = {cue.lyric_index: i for i, cue in enumerate(baseline)}
+    placed_by_idx = {idx_by_lyric[cue.lyric_index]: cue for cue in captions if cue.lyric_index in idx_by_lyric}
+    if not placed_by_idx:
+        return captions
+
+    def weight(cue: CaptionLine) -> float:
+        return float(max(2, len(normalize_for_lyric_match(cue.sync_text or cue.text))))
+
+    n = len(baseline)
+    idx = 0
+    while idx < n:
+        if idx in placed_by_idx:
+            idx += 1
+            continue
+        start_i = idx
+        while idx < n and idx not in placed_by_idx:
+            idx += 1
+        end_i = idx - 1
+        count = end_i - start_i + 1
+        left_i = start_i - 1 if start_i > 0 and (start_i - 1) in placed_by_idx else None
+        right_i = end_i + 1 if end_i + 1 < n and (end_i + 1) in placed_by_idx else None
+
+        if left_i is not None and right_i is not None:
+            win_start = placed_by_idx[left_i].end
+            win_end = placed_by_idx[right_i].start
+            if win_end - win_start < 0.08 * count:
+                win_start = max(placed_by_idx[left_i].start + 0.15, win_end - 0.12 * count)
+            all_timed = all(baseline[k].timing_source for k in (left_i, *range(start_i, end_i + 1), right_i))
+            if all_timed and baseline[right_i].start > baseline[left_i].end + 0.15:
+                src_lo = baseline[left_i].end
+                src_span = baseline[right_i].start - src_lo
+                dst_span = max(0.08 * count, win_end - win_start)
+                cursor = win_start
+                for k in range(start_i, end_i + 1):
+                    remaining = end_i - k
+                    s = win_start + (baseline[k].start - src_lo) / src_span * dst_span
+                    e = win_start + (baseline[k].end - src_lo) / src_span * dst_span
+                    s = max(cursor, min(s, win_end - 0.12 * (remaining + 1)))
+                    e = max(s + 0.12, min(e, win_end - 0.12 * remaining))
+                    placed_by_idx[k] = replace(baseline[k], start=s, end=e, timing_source="interpolated", review_reason="")
+                    cursor = e
+            else:
+                weights = [weight(baseline[k]) for k in range(start_i, end_i + 1)]
+                total_w = sum(weights) or float(count)
+                sub_start, sub_end = win_start, win_end
+                span = max(0.08 * count, sub_end - sub_start)
+                if span > 6.5 * count:
+                    interior_islands = [
+                        (a, b) for a, b in vocal_regions
+                        if a >= win_start + 2.0 and b <= win_end - 2.0 and 0.8 * count <= (b - a) <= 7.5 * count
+                    ]
+                    active = [
+                        (max(a, win_start), min(b, win_end))
+                        for a, b in vocal_regions
+                        if b > win_start + 0.1 and a < win_end - 0.1
+                    ]
+                    if interior_islands:
+                        sub_start, sub_end = max(interior_islands, key=lambda pair: pair[1] - pair[0])
+                    elif active and 0.4 * count <= (active[-1][1] - active[0][0]) <= 6.5 * count:
+                        sub_start, sub_end = active[0][0], active[-1][1]
+                    else:
+                        sub_end = min(win_end, win_start + 5.5 * count)
+                    span = max(0.08 * count, sub_end - sub_start)
+                cursor = sub_start
+                for offset, k in enumerate(range(start_i, end_i + 1)):
+                    dur = span * (weights[offset] / total_w)
+                    e = sub_end if k == end_i else min(sub_end, cursor + dur)
+                    placed_by_idx[k] = replace(baseline[k], start=cursor, end=max(cursor + 0.08, e),
+                                               timing_source="interpolated", review_reason="")
+                    cursor = placed_by_idx[k].end
+        elif right_i is not None:
+            win_end = placed_by_idx[right_i].start
+            all_timed = all(baseline[k].timing_source for k in (*range(start_i, end_i + 1), right_i))
+            if all_timed:
+                shift = win_end - baseline[right_i].start
+                cursor = 0.0
+                for k in range(start_i, end_i + 1):
+                    remaining = end_i - k
+                    s = max(cursor, min(baseline[k].start + shift, win_end - 0.15 * (remaining + 1)))
+                    e = max(s + 0.15, min(baseline[k].end + shift, win_end - 0.15 * remaining))
+                    placed_by_idx[k] = replace(baseline[k], start=s, end=e, timing_source="interpolated", review_reason="")
+                    cursor = e
+            else:
+                est_total = min(win_end, 3.2 * count)
+                cursor = max(0.0, win_end - est_total)
+                step = (win_end - cursor) / count
+                for k in range(start_i, end_i + 1):
+                    e = win_end if k == end_i else cursor + step
+                    placed_by_idx[k] = replace(baseline[k], start=cursor, end=max(cursor + 0.15, e),
+                                               timing_source="interpolated", review_reason="")
+                    cursor = placed_by_idx[k].end
+        elif left_i is not None:
+            win_start = placed_by_idx[left_i].end
+            all_timed = all(baseline[k].timing_source for k in (left_i, *range(start_i, end_i + 1)))
+            if all_timed and win_start < duration - 0.15 * count:
+                shift = win_start - baseline[left_i].end
+                cursor = win_start
+                for k in range(start_i, end_i + 1):
+                    remaining = end_i - k
+                    s = max(cursor, min(baseline[k].start + shift, duration - 0.15 * (remaining + 1)))
+                    e = max(s + 0.15, min(baseline[k].end + shift, duration - 0.15 * remaining))
+                    placed_by_idx[k] = replace(baseline[k], start=s, end=e, timing_source="interpolated", review_reason="")
+                    cursor = e
+            else:
+                tail_start = win_start
+                if duration - win_start > 15.0 and vocal_regions:
+                    later = [
+                        (max(a, win_start), min(b, duration))
+                        for a, b in vocal_regions
+                        if a > win_start + 5.0 and b - max(a, win_start) >= 2.0 and a < duration - 4.0
+                    ]
+                    if later:
+                        tail_start = later[0][0]
+                est_total = min(max(0.15 * count, duration - tail_start), 3.5 * count)
+                step = est_total / count
+                cursor = tail_start
+                for k in range(start_i, end_i + 1):
+                    e = min(duration, cursor + step)
+                    placed_by_idx[k] = replace(baseline[k], start=cursor, end=max(cursor + 0.12, e),
+                                               timing_source="interpolated", review_reason="")
+                    cursor = placed_by_idx[k].end
+
+    result = [placed_by_idx[i] for i in sorted(placed_by_idx)]
+    for idx in range(len(result) - 1):
+        cue, nxt = result[idx], result[idx + 1]
+        end = min(cue.end, nxt.start)
+        if nxt.lyric_index == cue.lyric_index + 1 and 1e-6 < nxt.start - end <= 0.95 and nxt.start - cue.start <= 8.5:
+            end = nxt.start
+        result[idx] = replace(cue, end=min(duration, max(cue.start + 0.05, end)))
+    result[-1] = replace(result[-1], end=min(duration, max(result[-1].start + 0.05, result[-1].end)))
+    validate_caption_sequence(result, len(result))
+    return result
 
 
 def make_cover_captions(
@@ -4011,6 +5287,8 @@ def make_cover_captions(
     duration: float,
     job: Path,
     asr_backend: str = "faster-whisper",
+    *,
+    fill_unplaced: bool = False,
 ) -> tuple[list[CaptionLine], str]:
     reference_audio = None
     reference_duration = None
@@ -4019,6 +5297,7 @@ def make_cover_captions(
     notes = []
     overrides = _catalog_overrides(lyrics)
     catalog = overrides is not None
+    input_artist, input_song_title = artist, song_title
     if reference_file or reference_youtube_url or (artist and song_title):
         try:
             reference_audio, note, artist, song_title = prepare_reference_audio(
@@ -4032,15 +5311,55 @@ def make_cover_captions(
 
     baseline = parse_cover_lrc(lyrics, sync_source)
     if catalog:
-        if not use_lrclib or reference_audio is None or reference_duration is None:
+        if not use_lrclib:
             raise gr.Error("가사를 자동으로 가져오려면 LRCLIB를 켜고 앨범 정보가 있는 공식 원곡을 지정하세요.")
-        source_artist, source_title, album = _catalog_reference_metadata(job, artist, song_title)
-        lrc, note = _catalog_lyrics(source_artist, source_title, album, reference_duration)
-        baseline = _catalog_captions(lrc, reference_duration, overrides)
-        notes.append(note)
-    elif baseline:
+        if reference_audio is None or reference_duration is None:
+            if overrides:
+                raise gr.Error("가사를 자동으로 가져오려면 LRCLIB를 켜고 앨범 정보가 있는 공식 원곡을 지정하세요.")
+            lrc, note = fetch_lrclib_synced_lyrics(artist, song_title, duration)
+            if lrc:
+                baseline = _catalog_captions(lrc, duration, overrides)
+                notes.append(note)
+            else:
+                fetched = _fetch_auto_plain_lyrics(
+                    input_artist, input_song_title, artist, song_title, duration,
+                )
+                if fetched is None:
+                    raise gr.Error("가사를 자동으로 가져오려면 LRCLIB를 켜고 앨범 정보가 있는 공식 원곡을 지정하세요.")
+                lyrics, lyric_source = fetched
+                catalog = False
+                notes.append(f"가사 자동 조회 ({lyric_source})")
+        else:
+            source_artist, source_title, album = _catalog_reference_metadata(job, artist, song_title)
+            try:
+                lrc, note = _catalog_lyrics(source_artist, source_title, album, reference_duration)
+                baseline = _catalog_captions(lrc, reference_duration, overrides)
+                notes.append(note)
+            except gr.Error as catalog_exc:
+                if overrides:
+                    raise
+                lrc, note = fetch_lrclib_synced_lyrics(source_artist, source_title, reference_duration)
+                if not lrc and (source_artist != input_artist or source_title != input_song_title):
+                    lrc, note = fetch_lrclib_synced_lyrics(input_artist, input_song_title, reference_duration)
+                if lrc:
+                    baseline = _catalog_captions(lrc, reference_duration, overrides)
+                    notes.append(note)
+                else:
+                    yt_info = next((job / "youtube_reference").glob("reference_download*.info.json"), None)
+                    yt_url = reference_youtube_url or (
+                        json.loads(yt_info.read_text(encoding="utf-8")).get("webpage_url", "") if yt_info else ""
+                    )
+                    fetched = _fetch_auto_plain_lyrics(
+                        input_artist, input_song_title, source_artist, source_title, reference_duration, yt_url,
+                    )
+                    if fetched is None:
+                        raise catalog_exc
+                    lyrics, lyric_source = fetched
+                    catalog = False
+                    notes.append(f"가사 자동 조회 ({lyric_source})")
+    if not catalog and baseline:
         notes.append("입력 LRC")
-    else:
+    elif not catalog:
         cleaned, removed = remove_duplicate_full_lyrics(lyrics)
         blocks = split_lyric_blocks(cleaned, lyric_grouping, sync_source)
         if not blocks:
@@ -4061,7 +5380,8 @@ def make_cover_captions(
             if separate_first:
                 try:
                     reference_vocals, device = separate_vocals_with_device(
-                        reference_audio, job / "original_vocals",
+                        _reference_demucs_input(reference_audio, reference_file, job),
+                        job / "original_vocals",
                     )
                     notes.append(f"원곡 보컬 분리 {device}")
                 except (RuntimeError, OSError):
@@ -4075,9 +5395,22 @@ def make_cover_captions(
             notes.append(f"원곡 LRC 초안 {len(baseline)}/{len(blocks)}줄 ({model_size}, {device.upper()})")
         elif not baseline:
             vocal_audio = _cover_vocal_audio(video, job, separate_first, notes)
-            captions, note = align_cover_from_untimed_lyrics(
-                blocks, vocal_audio, job, duration, model_size, language
-            )
+            try:
+                captions, note = align_cover_from_untimed_lyrics(
+                    blocks, vocal_audio, job, duration, model_size, language
+                )
+            except gr.Error:
+                if not fill_unplaced:
+                    raise
+                captions = align_blocks_by_activity(
+                    blocks, vocal_audio, job / "cover_activity", duration,
+                )
+                note = f"공연 발성 구간 기준 전체 배치 {len(captions)}줄"
+            if fill_unplaced and len(captions) < len(blocks):
+                captions = _fill_unplaced_cover_captions(
+                    [CaptionLine(0.0, 0.0, b.text, sync_text=b.sync_text, lyric_index=i) for i, b in enumerate(blocks, 1)],
+                    captions, duration, vocal_regions=_separated_vocal_regions(vocal_audio),
+                )
             return captions, " / ".join([note, *notes])
 
     validate_caption_sequence(baseline, len(baseline))
@@ -4104,8 +5437,28 @@ def make_cover_captions(
                             reference_captions, baseline, duration, mapping["reference"], mapping["performance"],
                         )
         except gr.Error as exc:
-            if original_draft is not None or catalog:
+            if (original_draft is not None or catalog) and overrides:
                 raise gr.Error(f"원곡 시간은 만들었지만 공연으로 옮기지 못해 내보내지 않았습니다. {exc}") from exc
+            if original_draft is not None or catalog:
+                vocal_audio = _cover_vocal_audio(video, job, separate_first, notes)
+                fallback_blocks = [LyricBlock(c.text, c.sync_text) for c in baseline]
+                try:
+                    captions, note = align_cover_from_untimed_lyrics(
+                        fallback_blocks, vocal_audio, job, duration, model_size, language,
+                    )
+                except gr.Error:
+                    if not fill_unplaced:
+                        raise
+                    captions = align_blocks_by_activity(
+                        fallback_blocks, vocal_audio, job / "cover_activity", duration,
+                    )
+                    note = f"공연 발성 구간 기준 전체 배치 {len(captions)}줄"
+                if fill_unplaced and len(captions) < len(fallback_blocks):
+                    captions = _fill_unplaced_cover_captions(
+                        [replace(c, lyric_index=i, timing_source="") for i, c in enumerate(baseline, 1)],
+                        captions, duration, vocal_regions=_separated_vocal_regions(vocal_audio),
+                    )
+                return captions, " / ".join([f"원곡 길이 차이로 공연 보컬 직접 정렬 ({exc})", note, *notes])
             reference_mapping_failed = True
             notes.append(f"원곡 오디오 정렬 생략: {exc}")
     if baseline[-1].end > duration:
@@ -4167,13 +5520,14 @@ def make_cover_captions(
                     notes.append(f"초반에 실제로 이어진 가사 {count}줄 재확인")
             except (gr.Error, RuntimeError, OSError, ValueError) as exc:
                 notes.append(f"초반 재확인 실패: {exc}")
+        vocal_regions = _separated_vocal_regions(vocal_audio)
+        local_map = job / "dtw" / "timing_consensus.npz"
         if original_draft is not None:
-            local_map = job / "dtw" / "timing_consensus.npz"
             if local_map.is_file():
                 with np.load(local_map, allow_pickle=False) as mapping:
                     checked, report = _draft_audio_consensus(
                         original_draft, baseline, checked, report,
-                        mapping["reference"], mapping["first"], mapping["second"],
+                        mapping["reference"], mapping["first"], mapping["second"], vocal_regions=vocal_regions,
                     )
                     def confirm_disagreement(left, right, windows):
                         try:
@@ -4191,12 +5545,46 @@ def make_cover_captions(
                     checked, report, recovered_disagreement = _recheck_draft_disagreement(
                         original_draft, checked, report, mapping["reference"], mapping["first"],
                         mapping["second"], duration, confirm_disagreement,
+                        vocal_regions=vocal_regions,
                     )
                     if recovered_disagreement:
                         notes.append(f"오디오 시간축 불일치 구간 공연 보컬로 {recovered_disagreement}줄 재확인")
-        captions, unplaced, joined = _export_cover_context(baseline, checked, report)
+        elif local_map.is_file() and vocal_regions and len(reference_captions) == len(baseline):
+            studio_lrc_cues = [
+                replace(cue, score=max(0.85, cue.score), timing_source="lrclib", lyric_index=idx)
+                for idx, cue in enumerate(reference_captions, 1)
+            ]
+            with np.load(local_map, allow_pickle=False) as mapping:
+                checked, report = _draft_audio_consensus(
+                    studio_lrc_cues, baseline, checked, report,
+                    mapping["reference"], mapping["first"], mapping["second"],
+                    vocal_regions=vocal_regions, require_live_vocals=True,
+                )
+        captions, unplaced, joined = _export_cover_context(baseline, checked, report, vocal_regions=vocal_regions)
         if not captions:
             raise gr.Error("공연 보컬에서 연속 가사 시각을 확인하지 못해 원곡 시각을 영상에 넣지 않았습니다.")
+        if fill_unplaced and unplaced and not overrides:
+            captions = _fill_unplaced_cover_captions(baseline, captions, duration, vocal_regions=vocal_regions)
+            unplaced = []
+            notes.append("미배치 가사를 앞뒤 구간에 맞춰 전체 보간")
+        if original_draft is None and (chorus_windows := _chorus_wordless_windows(captions, duration)):
+            try:
+                spoken = _scan_wordless_performance(vocal_audio, job / "audio.wav", model_size,
+                                                     detected_language, chorus_windows)
+                counts = Counter(normalize_for_lyric_match(cue.sync_text or cue.text) for cue in baseline)
+                repeat_keys = set() if (fill_unplaced and not overrides) else {
+                    key for key, count in counts.items() if count >= 2
+                }
+                captions, omitted, changes = _wordless_caption_guard(
+                    captions, spoken["analyses"], repeat_keys=repeat_keys,
+                )
+                unplaced.extend(omitted)
+                (job / "wordless_chorus.json").write_text(json.dumps(changes, indent=2), encoding="utf-8")
+                if changes:
+                    notes.append(f"후렴 허밍·추임새 또는 근거 부족으로 자막 {len(changes)}줄 정리")
+                validate_caption_sequence(captions, len(captions))
+            except (RuntimeError, OSError, ValueError) as exc:
+                notes.append(f"허밍 구간 확인 생략: {exc}")
         recovered = sum(cue.timing_source in ("context-vocal", "context-agreement") for cue in captions)
         if original_draft is not None:
             _write_reference_draft_lrc(job / "original-draft.lrc", original_draft, artist, song_title)
@@ -4396,7 +5784,7 @@ def _create_subtitles_impl(
         captions, status = make_cover_captions(
             video, reference_file, reference_youtube_url, artist, song_title, lyrics,
             lyric_grouping, sync_source, use_lrclib, model_size, language, separate_first,
-            duration, job, asr_backend,
+            duration, job, asr_backend, fill_unplaced=True,
         )
         captions = apply_global_offset(captions, float(global_offset), duration)
         validate_caption_sequence(captions, len(captions))
@@ -4714,6 +6102,7 @@ def timeline_rows(captions: list[dict], filter_mode: str) -> list[list[str]]:
         "context-vocal": "앞뒤 가사 확인 · 재탐색",
         "context-agreement": "검토 · 주변 가사와 교차 확인",
         "music-consensus": "검토 · 원곡 보컬 및 오디오 시간축",
+        "vocal-region": "검토 · 공연 발성이 있는 시각으로 선택",
         "forced": "가사 원문 정렬",
         "interpolated": "검토 · 보간",
         "reference": "검토 · 참조",
@@ -4728,7 +6117,7 @@ def timeline_rows(captions: list[dict], filter_mode: str) -> list[list[str]]:
          else labels.get(caption.get("timing_source", ""), "기존 모드")]
         for index, caption in enumerate(captions, 1)
         if filter_mode != "검토 필요" or caption.get("review_reason")
-        or caption.get("timing_source") in ("reference", "interpolated", "context-agreement", "music-consensus")
+        or caption.get("timing_source") in ("reference", "interpolated", "context-agreement", "music-consensus", "vocal-region")
     ]
 
 
@@ -4774,6 +6163,9 @@ def _run_vocal_timing_operation(request: dict) -> dict:
         if request["op"] == "recognize":
             words, device = transcribe_vocal_words(**args)
             return {"words": [row.__dict__ for row in words], "device": device}
+        if request["op"] == "wordless":
+            args["mix"] = Path(args["mix"])
+            return _scan_wordless_performance(**args)
         raise ValueError("Unsupported vocal timing operation.")
     except (gr.Error, RuntimeError, OSError, ValueError) as exc:
         return {"error": getattr(exc, "message", None) or str(exc)}
