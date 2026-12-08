@@ -1481,6 +1481,24 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual(text.splitlines()[1], "두 번째 가사")
         self.assertEqual(len(text.splitlines()), 6)
 
+    def test_apply_subtitle_preroll_avoids_overlap(self):
+        cues = [
+            app.CaptionLine(10.0, 12.0, "line 1", lyric_index=1),
+            app.CaptionLine(12.05, 14.0, "line 2", lyric_index=2),
+        ]
+        shifted = app.apply_subtitle_preroll(cues, 0.20)
+        self.assertAlmostEqual(shifted[0].start, 9.80)
+        self.assertAlmostEqual(shifted[1].start, 12.0)
+
+    def test_populate_batch_rows_and_build_app_clean(self):
+        rows = app._populate_batch_rows(["C:/videos/공원 - 곰팡이.mp4", "C:/videos/무희.mp4"])
+        self.assertEqual(rows, [
+            [str(Path("C:/videos/공원 - 곰팡이.mp4")), "공원", "곰팡이", "auto"],
+            [str(Path("C:/videos/무희.mp4")), "", "무희", "auto"],
+        ])
+        demo = app.build_app()
+        self.assertIsNotNone(demo)
+
 
 if __name__ == "__main__":
     unittest.main()
