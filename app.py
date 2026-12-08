@@ -6102,9 +6102,11 @@ STUDIO_CSS = """
 .studio-tabs > .tab-nav button[aria-selected="true"] { background: var(--studio-ink) !important; color: #fff !important; }
 .studio-tabs > .tabitem { padding: 10px 0 0 !important; border: 0 !important; }
 
-.studio-actions { display: grid !important; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px !important; }
-.studio-actions > *, .studio-downloads > * { min-width: 0 !important; }
-#studio-generate, #studio-stop { min-height: 40px; }
+.studio-actions { display: flex !important; align-items: center !important; gap: 10px !important; flex-wrap: nowrap !important; }
+.studio-actions > * { min-width: 0 !important; }
+.studio-downloads > * { min-width: 0 !important; }
+#studio-generate { flex: 1 1 auto !important; min-height: 40px; white-space: nowrap !important; }
+#studio-stop { flex: 0 0 auto !important; min-width: 84px !important; min-height: 40px; white-space: nowrap !important; }
 #studio-preview { aspect-ratio: 16 / 9; max-height: 290px; min-height: 0; background: var(--studio-video); border-radius: 8px; overflow: hidden; }
 #studio-preview video { aspect-ratio: 16 / 9; max-height: 290px; object-fit: contain; }
 #studio-preview svg { color: #acb0bc; }
@@ -6608,10 +6610,10 @@ def build_app() -> gr.Blocks:
                                     auto_fit_vocal_span = gr.Checkbox(label="기존 LRC 모드에서 보컬 길이 보정", value=True)
                                     auto_fit_mode = gr.Dropdown(label="보정 범위", choices=[("시작 시각 유지", "Keep LRC start, fit end"),
                                                                ("시작·종료 보정", "Fit start and end")], value="Keep LRC start, fit end")
-                        burn_video = gr.Checkbox(label="자막을 입힌 MP4 생성", value=True)
                         with gr.Row(elem_classes="studio-actions"):
+                            burn_video = gr.Checkbox(label="MP4 굽기", value=True, min_width=95, container=False)
                             create = gr.Button("자막 생성", variant="primary", elem_id="studio-generate")
-                            stop = gr.Button("작업 중단", elem_id="studio-stop")
+                            stop = gr.Button("중단", elem_id="studio-stop")
 
                     with gr.Column(scale=6, min_width=360, elem_classes="studio-result"):
                         gr.Markdown("## 결과 미리보기", elem_classes="studio-heading")
