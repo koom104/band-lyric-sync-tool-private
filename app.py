@@ -6043,67 +6043,87 @@ STUDIO_CSS = """
 .gradio-container {
   --studio-blush: #f9ebe6; --studio-paper: #fff8f4; --studio-ink: #171921;
   --studio-line: #e9dad4; --studio-brand: #aa3a32; --studio-video: #22252e;
-  max-width: 1280px !important; padding: 20px 28px 24px !important;
+  max-width: 1440px !important; padding: 10px 20px 14px !important;
 }
 .dark .gradio-container, .gradio-container.dark {
   --studio-blush: #392724; --studio-paper: #2d2323; --studio-ink: #121318;
   --studio-line: #59423f; --studio-brand: #ffa79b; --studio-video: #17191f;
 }
 .studio-header {
-  display: flex; align-items: center; gap: 14px; padding: 17px 0 19px;
-  border-bottom: 1px solid var(--studio-line);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 6px 0 10px; border-bottom: 1px solid var(--studio-line); margin-bottom: 6px;
 }
+.studio-header-left { display: flex; align-items: center; gap: 12px; }
 .studio-brand-mark {
-  display: grid; place-items: center; flex: 0 0 40px; height: 40px;
+  display: grid; place-items: center; flex: 0 0 34px; height: 34px;
   border-radius: 8px; background: var(--studio-ink); color: #fff;
-  font: 700 19px/1 var(--font);
+  font: 700 17px/1 var(--font);
 }
-.studio-header h1 { margin: 2px 0 0; font-size: 25px; line-height: 1.2; letter-spacing: 0; }
-.studio-header .studio-brand { color: var(--studio-brand); margin: 0; font-size: 12px; font-weight: 700; }
-.studio-layout { gap: 28px !important; align-items: start !important; }
-.studio-layout > .studio-settings, .studio-layout > .studio-result { gap: 12px; min-width: 0 !important; }
-.studio-heading h2 { font-size: 17px; margin: 0; letter-spacing: 0; }
-.studio-result { border-left: 1px solid var(--studio-line); padding-left: 24px; }
+.studio-header h1 { margin: 1px 0 0; font-size: 20px; line-height: 1.15; letter-spacing: 0; }
+.studio-header .studio-brand { color: var(--studio-brand); margin: 0; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+.studio-header-note { font-size: 12px; color: var(--body-text-color-subdued); margin: 0; }
+.studio-mode-tabs > .tab-nav {
+  display: inline-flex; gap: 4px; padding: 3px; border: 1px solid var(--studio-line) !important;
+  border-radius: 8px; background: var(--studio-paper); margin-bottom: 6px;
+}
+.studio-mode-tabs > .tab-nav button {
+  min-height: 30px; padding: 4px 14px; border: 0 !important; border-radius: 6px;
+  font-size: 13px; font-weight: 650;
+}
+.studio-mode-tabs > .tab-nav button.selected,
+.studio-mode-tabs > .tab-nav button[aria-selected="true"] { background: var(--studio-ink); color: #fff; }
+.studio-mode-tabs > .tabitem { padding: 6px 0 0 !important; border: 0 !important; }
+.studio-layout { gap: 20px !important; align-items: start !important; }
+.studio-layout > .studio-settings, .studio-layout > .studio-result { gap: 8px; min-width: 0 !important; }
+.studio-settings {
+  background: var(--background-fill-primary); border: 1px solid var(--studio-line);
+  border-radius: 10px; padding: 12px 14px !important;
+}
+.studio-result {
+  background: var(--background-fill-primary); border: 1px solid var(--studio-line);
+  border-radius: 10px; padding: 12px 14px !important;
+}
+.studio-heading h2 { font-size: 15px; margin: 0; letter-spacing: 0; }
 
 #studio-input-video {
   background: var(--studio-paper); border: 1px dashed var(--studio-line);
-  border-radius: 8px; overflow: hidden;
+  border-radius: 8px; overflow: hidden; min-height: 0 !important;
 }
 .studio-song-fields > * { min-width: 0 !important; }
 .studio-tabs { border: 0 !important; }
 .studio-tabs .tab-nav {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px;
-  padding: 4px; border: 0; border-radius: 8px; background: var(--studio-blush);
+  padding: 3px; border: 0; border-radius: 8px; background: var(--studio-blush);
 }
 .studio-tabs .tab-nav button {
-  justify-content: center; min-width: 0; min-height: 36px; padding: 5px 4px;
+  justify-content: center; min-width: 0; min-height: 30px; padding: 4px;
   border: 0 !important; border-radius: 6px; color: var(--body-text-color);
-  font-size: 13px; font-weight: 650; white-space: normal;
+  font-size: 12.5px; font-weight: 650; white-space: normal;
 }
 .studio-tabs .tab-nav button.selected,
 .studio-tabs .tab-nav button[aria-selected="true"] { background: var(--studio-ink); color: #fff; }
-.studio-tabs .tabitem { padding: 12px 0 0 !important; border: 0 !important; }
+.studio-tabs .tabitem { padding: 8px 0 0 !important; border: 0 !important; }
 
-.studio-actions { display: grid !important; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+.studio-actions { display: grid !important; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 8px !important; }
 .studio-actions > *, .studio-downloads > * { min-width: 0 !important; }
-#studio-generate, #studio-stop { min-height: 42px; }
-#studio-preview { aspect-ratio: 16 / 9; min-height: 0; background: var(--studio-video); border-radius: 8px; }
-#studio-preview video { aspect-ratio: 16 / 9; object-fit: contain; }
+#studio-generate, #studio-stop { min-height: 38px; }
+#studio-preview { aspect-ratio: 16 / 9; max-height: 270px; min-height: 0; background: var(--studio-video); border-radius: 8px; overflow: hidden; }
+#studio-preview video { aspect-ratio: 16 / 9; max-height: 270px; object-fit: contain; }
 #studio-preview svg { color: #acb0bc; }
-#studio-status textarea { font-size: 13px; }
+#studio-status textarea { font-size: 12.5px; line-height: 1.35; }
 .studio-downloads {
-  display: grid !important; grid-template-columns: repeat(3, minmax(0, 1fr));
+  display: grid !important; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px !important;
 }
-.studio-review-head { padding-top: 12px; border-top: 1px solid var(--studio-line); align-items: center; }
+.studio-review-head { padding-top: 6px; border-top: 1px solid var(--studio-line); align-items: center; }
 .studio-review-head .studio-heading { flex: 1 1 auto; }
 .studio-review-head fieldset { flex: 0 0 auto; }
 .studio-downloads > * { min-width: 0 !important; }
-#studio-timeline table { table-layout: fixed; }
-#studio-timeline td { white-space: pre-wrap; overflow-wrap: anywhere; }
+#studio-timeline table { table-layout: fixed; font-size: 12.5px; }
+#studio-timeline td { white-space: pre-wrap; overflow-wrap: anywhere; padding: 4px 6px !important; }
 .subtitle-style-stage {
-  aspect-ratio: var(--aspect); width: min(100%, calc(360px * var(--aspect)));
+  aspect-ratio: var(--aspect); width: min(100%, calc(220px * var(--aspect)));
   container-type: inline-size; position: relative;
-  background: #20292b; border-radius: 8px; overflow: hidden; margin: 0 auto 10px;
+  background: #20292b; border-radius: 8px; overflow: hidden; margin: 0 auto 6px;
 }
 .subtitle-style-stage span {
   position: absolute; left: var(--x); top: var(--y); width: max-content; max-width: 90%;
@@ -6115,11 +6135,11 @@ STUDIO_CSS = """
     linear-gradient(#829997, #829997) var(--x) 0 / 1px 100% no-repeat,
     linear-gradient(#829997, #829997) 0 var(--y) / 100% 1px no-repeat;
 }
-@media (max-width: 820px) {
-  .gradio-container { padding: 10px 14px 20px !important; }
-  .studio-layout { flex-direction: column; gap: 20px !important; }
+@media (max-width: 900px) {
+  .gradio-container { padding: 10px 12px 16px !important; }
+  .studio-layout { flex-direction: column; gap: 14px !important; }
   .studio-layout > div { flex-basis: auto !important; width: 100%; }
-  .studio-result { padding: 16px 0 0; border-top: 1px solid var(--studio-line); border-left: 0; }
+  .studio-downloads { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 """
 
@@ -6475,24 +6495,29 @@ def build_app() -> gr.Blocks:
     with gr.Blocks(title="Band Lyric Sync Tool") as demo:
         frame_aspect = gr.State(DEFAULT_FRAME_ASPECT)
         gr.HTML(
-            '<header class="studio-header"><span class="studio-brand-mark" aria-hidden="true">A</span>'
-            '<div><p class="studio-brand">Andante</p><h1>Band Lyric Sync</h1></div></header>'
+            '<header class="studio-header">'
+            '<div class="studio-header-left">'
+            '<span class="studio-brand-mark" aria-hidden="true">A</span>'
+            '<div><p class="studio-brand">Andante Bandroom</p><h1>Band Lyric Sync</h1></div>'
+            '</div>'
+            '<p class="studio-header-note">영상과 곡·아티스트만 넣으면 가사 조회부터 자막 생성까지 한 번에 처리됩니다</p>'
+            '</header>'
         )
-        with gr.Tabs():
+        with gr.Tabs(elem_classes="studio-mode-tabs"):
             with gr.Tab("단일 영상"):
                 with gr.Row(elem_classes="studio-layout"):
                     with gr.Column(scale=5, min_width=340, elem_classes="studio-settings"):
                         gr.Markdown("## 자막 작업", elem_classes="studio-heading")
                         video = gr.File(label="공연 영상", file_types=["video"], type="filepath",
-                                        height=108, elem_id="studio-input-video")
+                                        height=78, elem_id="studio-input-video")
                         with gr.Row(elem_classes="studio-song-fields"):
                             artist = gr.Textbox(label="아티스트", placeholder="아티스트 이름", min_width=120)
                             song_title = gr.Textbox(label="곡 제목", placeholder="곡 제목", min_width=120)
                         with gr.Tabs(elem_classes="studio-tabs"):
                             with gr.Tab("가사"):
                                 lyrics = gr.Textbox(
-                                    label="가사 또는 LRC", lines=9, max_lines=15, elem_id="studio-lyrics",
-                                    placeholder="비워두면 버전이 맞는 원곡 가사를 조회합니다.",
+                                    label="가사 또는 LRC", lines=5, max_lines=7, elem_id="studio-lyrics",
+                                    placeholder="비워두면 아티스트·곡명으로 가사를 자동 조회합니다.",
                                 )
                                 with gr.Row():
                                     lyric_grouping = gr.Dropdown(
@@ -6592,13 +6617,12 @@ def build_app() -> gr.Blocks:
                         gr.Markdown("## 결과 미리보기", elem_classes="studio-heading")
                         preview = gr.Video(label="결과 영상", interactive=False, buttons=[], elem_id="studio-preview")
                         with gr.Row(elem_classes="studio-downloads"):
-                            mp4_file = gr.DownloadButton("MP4", interactive=False, min_width=90)
-                            srt_file = gr.DownloadButton("SRT", interactive=False, min_width=90)
-                            ass_file = gr.DownloadButton("ASS", interactive=False, min_width=90)
-                        with gr.Row():
-                            original_lrc_file = gr.DownloadButton("원곡 LRC 초안", interactive=False, visible=False)
-                            review_csv_file = gr.DownloadButton("검토표 CSV", interactive=False, visible=False)
-                        status = gr.Textbox(label="작업 상태", lines=2, max_lines=4, interactive=False, elem_id="studio-status")
+                            mp4_file = gr.DownloadButton("MP4", interactive=False, min_width=70)
+                            srt_file = gr.DownloadButton("SRT", interactive=False, min_width=70)
+                            ass_file = gr.DownloadButton("ASS", interactive=False, min_width=70)
+                            original_lrc_file = gr.DownloadButton("원곡 LRC", interactive=False, visible=False, min_width=80)
+                            review_csv_file = gr.DownloadButton("검토표 CSV", interactive=False, visible=False, min_width=80)
+                        status = gr.Textbox(label="작업 상태", lines=1, max_lines=2, interactive=False, elem_id="studio-status")
                         reference_choice = gr.Dropdown(label="공식 원곡 버전", choices=[], visible=False, interactive=True)
                         with gr.Row(elem_classes="studio-review-head"):
                             gr.Markdown("## 자막 타임라인", elem_classes="studio-heading")
@@ -6606,7 +6630,7 @@ def build_app() -> gr.Blocks:
                                                    container=False, value="전체", min_width=150)
                         timeline = gr.Dataframe(
                             headers=["번호", "시작", "종료", "가사", "근거"], datatype="str", value=[],
-                            interactive=False, max_height=340, column_widths=[56, 111, 111, 270, 104], elem_id="studio-timeline",
+                            interactive=False, max_height=210, column_widths=[50, 96, 96, 250, 96], elem_id="studio-timeline",
                         )
                         captions = gr.State([])
                         seek = gr.Number(visible=False)
@@ -6656,35 +6680,43 @@ def build_app() -> gr.Blocks:
                 }""",
             )
             with gr.Tab("일괄 처리"):
-                gr.Markdown("## 여러 영상 순차 자동 자막 생성")
-                batch_videos = gr.File(
-                    label="공연 영상 여러 개 선택",
-                    file_count="multiple",
-                    file_types=["video"],
-                    type="filepath",
-                )
-                batch_table = gr.Dataframe(
-                    label="곡 정보 (아티스트·곡 제목을 입력하세요)",
-                    headers=["파일 경로", "아티스트", "곡 제목", "언어"],
-                    datatype=["str", "str", "str", "str"],
-                    interactive=True,
-                    value=[],
-                )
-                with gr.Row():
-                    batch_model = gr.Dropdown(
-                        label="Whisper 모델", choices=["small", "medium", "large-v3"], value="medium",
-                    )
-                    batch_preroll = gr.Slider(
-                        label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.15, step=0.05,
-                    )
-                    batch_burn = gr.Checkbox(label="자막을 입힌 MP4 생성", value=True)
-                batch_out_dir = gr.Textbox(
-                    label="결과 저장 폴더",
-                    value=str(DATA_ROOT / "batch_outputs"),
-                )
-                batch_start = gr.Button("일괄 자막 생성 시작", variant="primary")
-                batch_status = gr.Textbox(label="진행 로그", lines=8, interactive=False)
-                batch_outputs = gr.File(label="생성된 파일", interactive=False)
+                with gr.Row(elem_classes="studio-layout"):
+                    with gr.Column(scale=6, min_width=380, elem_classes="studio-settings"):
+                        gr.Markdown("## 여러 영상 순차 자동 자막 생성", elem_classes="studio-heading")
+                        batch_videos = gr.File(
+                            label="공연 영상 여러 개 선택",
+                            file_count="multiple",
+                            file_types=["video"],
+                            type="filepath",
+                            height=82,
+                        )
+                        batch_table = gr.Dataframe(
+                            label="곡 정보 (아티스트·곡 제목을 입력하세요)",
+                            headers=["파일 경로", "아티스트", "곡 제목", "언어"],
+                            datatype=["str", "str", "str", "str"],
+                            interactive=True,
+                            max_height=240,
+                            value=[],
+                        )
+                        with gr.Row():
+                            batch_model = gr.Dropdown(
+                                label="Whisper 모델", choices=["small", "medium", "large-v3"], value="medium", min_width=110,
+                            )
+                            batch_preroll = gr.Slider(
+                                label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.15, step=0.05, min_width=120,
+                            )
+                            batch_burn = gr.Checkbox(label="MP4 굽기", value=True)
+                        with gr.Row():
+                            batch_out_dir = gr.Textbox(
+                                label="결과 저장 폴더",
+                                value=str(DATA_ROOT / "batch_outputs"),
+                                scale=3,
+                            )
+                            batch_start = gr.Button("일괄 시작", variant="primary", scale=1)
+                    with gr.Column(scale=5, min_width=320, elem_classes="studio-result"):
+                        gr.Markdown("## 일괄 처리 현황", elem_classes="studio-heading")
+                        batch_status = gr.Textbox(label="진행 로그", lines=9, max_lines=12, interactive=False)
+                        batch_outputs = gr.File(label="생성된 파일", interactive=False, height=210)
                 batch_videos.change(
                     _populate_batch_rows,
                     inputs=[batch_videos],
