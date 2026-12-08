@@ -6406,6 +6406,32 @@ def selected_timestamp(captions: list[dict], filter_mode: str, event: gr.SelectD
     return -1
 
 
+def _browse_output_folder(current_dir: str = "") -> object:
+    """Open a native folder picker dialog and return the chosen directory."""
+    initial = current_dir.strip() if current_dir and Path(current_dir.strip()).is_dir() else str(DATA_ROOT)
+    script = (
+        "import tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        f"path = filedialog.askdirectory(initialdir={initial!r}, title='결과 저장 폴더 선택')\n"
+        "root.destroy()\n"
+        "print(path or '')\n"
+    )
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe":
+        python = python.with_name("python.exe")
+    try:
+        chosen = subprocess.check_output(
+            [str(python), "-c", script],
+            text=True, encoding="utf-8", errors="replace", timeout=120,
+        ).strip()
+        return chosen if chosen else gr.skip()
+    except Exception:
+        return gr.skip()
+
+
 def _populate_batch_rows(files: list | None) -> list[list[str]]:
     rows: list[list[str]] = []
     for item in files or []:
@@ -6439,7 +6465,10 @@ def stop_batch_job(request: gr.Request) -> None:
 def _run_batch_subtitles(
     request: gr.Request,
     rows: list[list[str]] | object,
+    alignment_mode: str,
+    separate_first: bool,
     model_size: str,
+    asr_backend: str,
     burn_video: bool,
     pre_roll: float,
     output_dir: str,
@@ -6451,6 +6480,9 @@ def _run_batch_subtitles(
     outline_color: str,
     outline: float,
     shadow: float,
+    position_x: float,
+    position_y: float,
+    position_anchor: str,
 ):
     import shutil
 
@@ -6491,10 +6523,11 @@ def _run_batch_subtitles(
             yield "\n".join(logs), exported
             args = (
                 video_path, None, "", artist_val, title_val, "",
-                "Every non-empty line", "All lines", COVER_MODE, 0.0, "",
+                "Every non-empty line", "All lines", alignment_mode, 0.0, "",
                 True, True, "Piecewise anchors", font, int(font_size), position, int(margin_v),
                 primary_color, outline_color, float(outline), float(shadow), model_size, lang_val,
-                True, burn_video, "faster-whisper", 50, 90, "2", float(pre_roll),
+                bool(separate_first), burn_video, asr_backend,
+                float(position_x), float(position_y), str(position_anchor), float(pre_roll),
             )
             try:
                 result = _run_subtitle_worker(args, stopped)
@@ -6550,7 +6583,7 @@ def build_app() -> gr.Blocks:
         with gr.Tabs(elem_classes="studio-mode-tabs"):
             with gr.Tab("단일 영상"):
                 with gr.Row(elem_classes="studio-layout"):
-                    with gr.Column(scale=5, min_width=340, elem_classes="studio-settings"):
+                    with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
                         gr.Markdown("## 자막 작업", elem_classes="studio-heading")
                         video = gr.File(label="공연 영상", file_types=["video"], type="filepath",
                                         height=115, elem_id="studio-input-video")
@@ -6585,79 +6618,12 @@ def build_app() -> gr.Blocks:
                                 lrclib_autocomplete = gr.Button("LRCLIB 곡 정보 찾기", size="sm")
                                 use_lrclib = gr.Checkbox(label="LRCLIB에서 시간 정보 찾기", value=True)
                                 lookup_status = gr.Textbox(label="검색 결과", interactive=False)
-                            with gr.Tab("스타일"):
-                                style_preview = gr.HTML(
-                                    subtitle_style_preview(default_font, 48, "Bottom center", 70,
-                                                           "#FFFFFF", "#000000", 2.5, 1, ""),
-                                    elem_id="studio-style-preview",
-                                )
-                                font = gr.Dropdown(
-                                    label="설치된 글꼴", value=default_font, allow_custom_value=True,
-                                    choices=list(font_choices),
-                                    elem_id="studio-font",
-                                )
-                                font_size = gr.Slider(label="글자 크기", minimum=24, maximum=96, value=48, step=1)
-                                position = gr.Dropdown(
-                                    label="자막 위치",
-                                    choices=[("하단 중앙", "Bottom center"), ("화면 중앙", "Middle center"),
-                                             ("상단 중앙", "Top center"), ("직접 배치", "Custom")],
-                                    value="Bottom center", elem_id="studio-position",
-                                )
-                                margin_v = gr.Slider(label="세로 여백", minimum=0, maximum=270, value=70, step=1)
-                                with gr.Column(visible=False) as custom_position:
-                                    with gr.Row():
-                                        position_x = gr.Slider(label="가로 위치 (%)", minimum=0, maximum=100,
-                                                               value=50, step=0.1, min_width=125, elem_id="studio-position-x")
-                                        position_y = gr.Slider(label="세로 위치 (%)", minimum=0, maximum=100,
-                                                               value=90, step=0.1, min_width=125, elem_id="studio-position-y")
-                                    position_anchor = gr.Dropdown(
-                                        label="자막 기준점",
-                                        choices=[("좌상단", "7"), ("상단 중앙", "8"), ("우상단", "9"),
-                                                 ("좌측 중앙", "4"), ("정중앙", "5"), ("우측 중앙", "6"),
-                                                 ("좌하단", "1"), ("하단 중앙", "2"), ("우하단", "3")],
-                                        value="2", elem_id="studio-position-anchor",
-                                    )
-                                with gr.Row():
-                                    primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=100)
-                                    outline_color = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=100)
-                                with gr.Row():
-                                    outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.5, step=0.5, min_width=125)
-                                    shadow = gr.Slider(label="그림자", minimum=0, maximum=6, value=1, step=0.5, min_width=125)
-                            with gr.Tab("정렬"):
-                                alignment_mode = gr.Dropdown(
-                                    label="정렬 방식",
-                                    choices=[("공연 보컬 기준점", COVER_MODE), ("기존 레퍼런스 DTW", "Reference audio DTW"),
-                                             ("LRCLIB 시간 사용", "LRCLIB synced lyrics"), ("보컬 활동 구간", "Vocal activity sequential"),
-                                             ("Whisper 가사 유사도", "Whisper fuzzy match"), ("수동 기준점", "Manual anchors"),
-                                             ("균등 배치", "Even spacing")],
-                                    value=COVER_MODE,
-                                )
-                                separate_first = gr.Checkbox(label="보컬 분리", value=True)
-                                with gr.Row():
-                                    model_size = gr.Dropdown(
-                                        label="Whisper 모델", choices=["small", "medium", "large-v3"],
-                                        value="medium", min_width=125, elem_id="studio-model",
-                                    )
-                                    language = gr.Dropdown(label="보컬 언어", choices=[("자동", "auto"), ("한국어", "ko"),
-                                                            ("영어", "en"), ("일본어", "ja")], value="auto", min_width=125)
-                                asr_backend = gr.Radio(
-                                    [("기존 Whisper (CUDA / CPU)", "faster-whisper"),
-                                     ("Intel Arc GPU (OpenVINO)", "openvino")],
-                                    value="faster-whisper", label="공연 보컬 인식",
-                                )
-                                with gr.Accordion("세부 설정", open=False):
-                                    global_offset = gr.Slider(label="전체 시간 이동 (초)", minimum=-10, maximum=10, value=0, step=0.1)
-                                    pre_roll = gr.Slider(label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.15, step=0.05)
-                                    timing_anchors = gr.Textbox(label="수동 기준점", lines=2, placeholder="1=23.4")
-                                    auto_fit_vocal_span = gr.Checkbox(label="기존 LRC 모드에서 보컬 길이 보정", value=True)
-                                    auto_fit_mode = gr.Dropdown(label="보정 범위", choices=[("시작 시각 유지", "Keep LRC start, fit end"),
-                                                               ("시작·종료 보정", "Fit start and end")], value="Keep LRC start, fit end")
                         with gr.Row(elem_classes="studio-actions"):
                             burn_video = gr.Checkbox(label="MP4 굽기", value=True, min_width=95, container=False)
                             create = gr.Button("자막 생성", variant="primary", elem_id="studio-generate")
                             stop = gr.Button("중단", elem_id="studio-stop")
 
-                    with gr.Column(scale=6, min_width=360, elem_classes="studio-result"):
+                    with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
                         gr.Markdown("## 결과 미리보기", elem_classes="studio-heading")
                         preview = gr.Video(label="결과 영상", interactive=False, buttons=[], elem_id="studio-preview")
                         with gr.Row(elem_classes="studio-downloads"):
@@ -6678,6 +6644,126 @@ def build_app() -> gr.Blocks:
                         )
                         captions = gr.State([])
                         seek = gr.Number(visible=False)
+
+            with gr.Tab("일괄 처리"):
+                with gr.Row(elem_classes="studio-layout"):
+                    with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
+                        gr.Markdown("## 여러 영상 순차 자동 자막 생성", elem_classes="studio-heading")
+                        batch_videos = gr.File(
+                            label="공연 영상 여러 개 선택",
+                            file_count="multiple",
+                            file_types=["video"],
+                            type="filepath",
+                            height=115,
+                        )
+                        batch_table = gr.Dataframe(
+                            label="곡 정보 (아티스트·곡 제목을 입력하세요)",
+                            headers=["파일 경로", "아티스트", "곡 제목", "언어"],
+                            datatype=["str", "str", "str", "str"],
+                            interactive=True,
+                            max_height=260,
+                            value=[],
+                        )
+                        with gr.Row(elem_classes="studio-actions"):
+                            batch_burn = gr.Checkbox(label="MP4 굽기", value=True, min_width=95, container=False)
+                            batch_start = gr.Button("일괄 시작", variant="primary", elem_id="studio-generate")
+                            batch_stop = gr.Button("중단", elem_id="studio-stop")
+                    with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
+                        gr.Markdown("## 일괄 처리 현황", elem_classes="studio-heading")
+                        batch_status = gr.Textbox(label="진행 로그", lines=10, max_lines=14, interactive=False)
+                        batch_outputs = gr.File(label="생성된 파일", interactive=False, height=230)
+
+            with gr.Tab("자막 스타일"):
+                with gr.Row(elem_classes="studio-layout"):
+                    with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
+                        gr.Markdown("## 공통 자막 스타일 (단일·일괄 공통)", elem_classes="studio-heading")
+                        font = gr.Dropdown(
+                            label="설치된 글꼴", value=default_font, allow_custom_value=True,
+                            choices=list(font_choices), elem_id="studio-font",
+                        )
+                        with gr.Row():
+                            font_size = gr.Slider(label="글자 크기", minimum=24, maximum=96, value=48, step=1)
+                            margin_v = gr.Slider(label="세로 여백", minimum=0, maximum=270, value=70, step=1)
+                        position = gr.Dropdown(
+                            label="자막 위치",
+                            choices=[("하단 중앙", "Bottom center"), ("화면 중앙", "Middle center"),
+                                     ("상단 중앙", "Top center"), ("직접 배치", "Custom")],
+                            value="Bottom center", elem_id="studio-position",
+                        )
+                        with gr.Column(visible=False) as custom_position:
+                            with gr.Row():
+                                position_x = gr.Slider(label="가로 위치 (%)", minimum=0, maximum=100,
+                                                       value=50, step=0.1, min_width=125, elem_id="studio-position-x")
+                                position_y = gr.Slider(label="세로 위치 (%)", minimum=0, maximum=100,
+                                                       value=90, step=0.1, min_width=125, elem_id="studio-position-y")
+                            position_anchor = gr.Dropdown(
+                                label="자막 기준점",
+                                choices=[("좌상단", "7"), ("상단 중앙", "8"), ("우상단", "9"),
+                                         ("좌측 중앙", "4"), ("정중앙", "5"), ("우측 중앙", "6"),
+                                         ("좌하단", "1"), ("하단 중앙", "2"), ("우하단", "3")],
+                                value="2", elem_id="studio-position-anchor",
+                            )
+                        with gr.Row():
+                            primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF", min_width=100)
+                            outline_color = gr.ColorPicker(label="테두리 색상", value="#000000", min_width=100)
+                            outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.5, step=0.5, min_width=110)
+                            shadow = gr.Slider(label="그림자", minimum=0, maximum=6, value=1, step=0.5, min_width=110)
+                    with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
+                        gr.Markdown("## 스타일 미리보기", elem_classes="studio-heading")
+                        style_preview = gr.HTML(
+                            subtitle_style_preview(default_font, 48, "Bottom center", 70,
+                                                   "#FFFFFF", "#000000", 2.5, 1, ""),
+                            elem_id="studio-style-preview",
+                        )
+
+            with gr.Tab("정렬 · 저장 설정"):
+                with gr.Row(elem_classes="studio-layout"):
+                    with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
+                        gr.Markdown("## 공통 정렬 설정 (단일·일괄 공통)", elem_classes="studio-heading")
+                        alignment_mode = gr.Dropdown(
+                            label="정렬 방식",
+                            choices=[("공연 보컬 기준점", COVER_MODE), ("기존 레퍼런스 DTW", "Reference audio DTW"),
+                                     ("LRCLIB 시간 사용", "LRCLIB synced lyrics"), ("보컬 활동 구간", "Vocal activity sequential"),
+                                     ("Whisper 가사 유사도", "Whisper fuzzy match"), ("수동 기준점", "Manual anchors"),
+                                     ("균등 배치", "Even spacing")],
+                            value=COVER_MODE,
+                        )
+                        with gr.Row():
+                            model_size = gr.Dropdown(
+                                label="Whisper 모델", choices=["small", "medium", "large-v3"],
+                                value="medium", min_width=125, elem_id="studio-model",
+                            )
+                            language = gr.Dropdown(
+                                label="보컬 언어 (단일 영상)", choices=[("자동", "auto"), ("한국어", "ko"),
+                                ("영어", "en"), ("일본어", "ja")], value="auto", min_width=125,
+                            )
+                        asr_backend = gr.Radio(
+                            [("기존 Whisper (CUDA / CPU)", "faster-whisper"),
+                             ("Intel Arc GPU (OpenVINO)", "openvino")],
+                            value="faster-whisper", label="공연 보컬 인식",
+                        )
+                        separate_first = gr.Checkbox(label="보컬 분리", value=True)
+                    with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
+                        gr.Markdown("## 저장 경로 및 타이밍 세부 설정", elem_classes="studio-heading")
+                        with gr.Row():
+                            batch_out_dir = gr.Textbox(
+                                label="일괄 처리 저장 폴더",
+                                value=str(DATA_ROOT / "batch_outputs"),
+                                scale=4,
+                            )
+                            browse_dir_btn = gr.Button("폴더 선택", scale=1)
+                        with gr.Row():
+                            global_offset = gr.Slider(label="전체 시간 이동 (초)", minimum=-10, maximum=10, value=0, step=0.1)
+                            pre_roll = gr.Slider(label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.15, step=0.05)
+                        timing_anchors = gr.Textbox(label="수동 기준점 (단일 영상)", lines=2, placeholder="1=23.4")
+                        with gr.Row():
+                            auto_fit_vocal_span = gr.Checkbox(label="기존 LRC 모드에서 보컬 길이 보정", value=True)
+                            auto_fit_mode = gr.Dropdown(
+                                label="보정 범위",
+                                choices=[("시작 시각 유지", "Keep LRC start, fit end"),
+                                         ("시작·종료 보정", "Fit start and end")],
+                                value="Keep LRC start, fit end",
+                            )
 
             lrclib_autocomplete.click(
                 autocomplete_lrclib_fields,
@@ -6723,96 +6809,30 @@ def build_app() -> gr.Blocks:
                     if (video && Number.isFinite(time) && time >= 0) video.currentTime = time;
                 }""",
             )
-            with gr.Tab("일괄 처리"):
-                with gr.Row(elem_classes="studio-layout"):
-                    with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
-                        gr.Markdown("## 여러 영상 순차 자동 자막 생성", elem_classes="studio-heading")
-                        with gr.Tabs(elem_classes="studio-tabs"):
-                            with gr.Tab("곡 목록"):
-                                batch_videos = gr.File(
-                                    label="공연 영상 여러 개 선택",
-                                    file_count="multiple",
-                                    file_types=["video"],
-                                    type="filepath",
-                                    height=115,
-                                )
-                                batch_table = gr.Dataframe(
-                                    label="곡 정보 (아티스트·곡 제목을 입력하세요)",
-                                    headers=["파일 경로", "아티스트", "곡 제목", "언어"],
-                                    datatype=["str", "str", "str", "str"],
-                                    interactive=True,
-                                    max_height=220,
-                                    value=[],
-                                )
-                            with gr.Tab("스타일"):
-                                batch_style_preview = gr.HTML(
-                                    subtitle_style_preview(default_font, 48, "Bottom center", 70,
-                                                           "#FFFFFF", "#000000", 2.5, 1, ""),
-                                )
-                                batch_font = gr.Dropdown(
-                                    label="설치된 글꼴", value=default_font, allow_custom_value=True,
-                                    choices=list(font_choices),
-                                )
-                                with gr.Row():
-                                    batch_font_size = gr.Slider(label="글자 크기", minimum=24, maximum=96, value=48, step=1)
-                                    batch_margin_v = gr.Slider(label="세로 여백", minimum=0, maximum=270, value=70, step=1)
-                                batch_position = gr.Dropdown(
-                                    label="자막 위치",
-                                    choices=[("하단 중앙", "Bottom center"), ("화면 중앙", "Middle center"),
-                                             ("상단 중앙", "Top center")],
-                                    value="Bottom center",
-                                )
-                                with gr.Row():
-                                    batch_primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF")
-                                    batch_outline_color = gr.ColorPicker(label="테두리 색상", value="#000000")
-                                    batch_outline = gr.Slider(label="테두리", minimum=0, maximum=8, value=2.5, step=0.5)
-                                    batch_shadow = gr.Slider(label="그림자", minimum=0, maximum=6, value=1, step=0.5)
-                            with gr.Tab("설정"):
-                                with gr.Row():
-                                    batch_model = gr.Dropdown(
-                                        label="Whisper 모델", choices=["small", "medium", "large-v3"], value="medium",
-                                    )
-                                    batch_preroll = gr.Slider(
-                                        label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.15, step=0.05,
-                                    )
-                                batch_out_dir = gr.Textbox(
-                                    label="결과 저장 폴더",
-                                    value=str(DATA_ROOT / "batch_outputs"),
-                                )
-                        with gr.Row(elem_classes="studio-actions"):
-                            batch_burn = gr.Checkbox(label="MP4 굽기", value=True, min_width=95, container=False)
-                            batch_start = gr.Button("일괄 시작", variant="primary", elem_id="studio-generate")
-                            batch_stop = gr.Button("중단", elem_id="studio-stop")
-                    with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
-                        gr.Markdown("## 일괄 처리 현황", elem_classes="studio-heading")
-                        batch_status = gr.Textbox(label="진행 로그", lines=10, max_lines=14, interactive=False)
-                        batch_outputs = gr.File(label="생성된 파일", interactive=False, height=230)
-                batch_videos.change(
-                    _populate_batch_rows,
-                    inputs=[batch_videos],
-                    outputs=[batch_table],
-                    queue=False,
-                )
-                batch_style_inputs = [
-                    batch_font, batch_font_size, batch_position, batch_margin_v,
-                    batch_primary_color, batch_outline_color, batch_outline, batch_shadow,
-                    gr.State(""), gr.State(50), gr.State(90), gr.State("2"), frame_aspect,
-                ]
-                gr.on(
-                    triggers=[c.change for c in batch_style_inputs[:8]],
-                    fn=subtitle_style_preview, inputs=batch_style_inputs, outputs=batch_style_preview,
-                    queue=False, show_progress="hidden",
-                )
-                batch_start.click(
-                    _run_batch_subtitles,
-                    inputs=[
-                        batch_table, batch_model, batch_burn, batch_preroll, batch_out_dir,
-                        batch_font, batch_font_size, batch_position, batch_margin_v,
-                        batch_primary_color, batch_outline_color, batch_outline, batch_shadow,
-                    ],
-                    outputs=[batch_status, batch_outputs],
-                )
-                batch_stop.click(stop_batch_job, queue=False, show_progress="hidden")
+            browse_dir_btn.click(
+                _browse_output_folder,
+                inputs=[batch_out_dir],
+                outputs=[batch_out_dir],
+                queue=False,
+                show_progress="hidden",
+            )
+            batch_videos.change(
+                _populate_batch_rows,
+                inputs=[batch_videos],
+                outputs=[batch_table],
+                queue=False,
+            )
+            batch_start.click(
+                _run_batch_subtitles,
+                inputs=[
+                    batch_table, alignment_mode, separate_first, model_size, asr_backend,
+                    batch_burn, pre_roll, batch_out_dir,
+                    font, font_size, position, margin_v, primary_color, outline_color, outline, shadow,
+                    position_x, position_y, position_anchor,
+                ],
+                outputs=[batch_status, batch_outputs],
+            )
+            batch_stop.click(stop_batch_job, queue=False, show_progress="hidden")
     return demo
 
 
