@@ -5513,6 +5513,7 @@ def make_cover_captions(
         notes.append(note)
 
     baseline = parse_cover_lrc(lyrics, sync_source)
+    auto_fetched_plain = False
     if catalog:
         if not use_lrclib:
             raise gr.Error("가사를 자동으로 가져오려면 LRCLIB를 켜고 앨범 정보가 있는 공식 원곡을 지정하세요.")
@@ -5531,6 +5532,7 @@ def make_cover_captions(
                     raise gr.Error("가사를 자동으로 가져오려면 LRCLIB를 켜고 앨범 정보가 있는 공식 원곡을 지정하세요.")
                 lyrics, lyric_source = fetched
                 catalog = False
+                auto_fetched_plain = True
                 notes.append(f"가사 자동 조회 ({lyric_source})")
         else:
             source_artist, source_title, album = _catalog_reference_metadata(job, artist, song_title)
@@ -5559,12 +5561,15 @@ def make_cover_captions(
                         raise catalog_exc
                     lyrics, lyric_source = fetched
                     catalog = False
+                    auto_fetched_plain = True
                     notes.append(f"가사 자동 조회 ({lyric_source})")
     if not catalog and baseline:
         notes.append("입력 LRC")
     elif not catalog:
         cleaned, removed = remove_duplicate_full_lyrics(lyrics)
-        blocks = split_lyric_blocks(cleaned, lyric_grouping, sync_source)
+        effective_grouping = "Every non-empty line" if auto_fetched_plain else lyric_grouping
+        effective_sync_source = "All lines" if auto_fetched_plain else sync_source
+        blocks = split_lyric_blocks(cleaned, effective_grouping, effective_sync_source)
         if not blocks:
             raise gr.Error("정렬할 가사 블록이 없습니다.")
         if removed:
@@ -6345,6 +6350,21 @@ STUDIO_CSS = """
 .studio-review-head fieldset { flex: 0 0 auto; }
 #studio-timeline table { table-layout: fixed; font-size: 13px; }
 #studio-timeline td { white-space: pre-wrap; overflow-wrap: anywhere; padding: 5px 8px !important; }
+#studio-live-stage-box {
+  position: relative; width: min(100%, 560px); margin: 0 auto 8px;
+  border-radius: 8px; overflow: hidden; background: #20292b;
+}
+#studio-live-stage-box:has(video) .subtitle-style-stage {
+  background: transparent !important; width: 100% !important; max-width: 100% !important;
+  height: 100% !important; margin: 0 !important;
+}
+#studio-live-stage-box:has(video) #studio-style-preview {
+  position: absolute; inset: 0 0 38px 0; z-index: 5; pointer-events: none;
+  display: flex; align-items: center; justify-content: center;
+  padding: 0 !important; background: transparent !important; border: none !important;
+}
+#studio-live-video { border: none !important; background: transparent !important; }
+#studio-live-video video { width: 100%; display: block; border-radius: 8px; }
 .subtitle-style-stage {
   aspect-ratio: var(--aspect); width: min(100%, calc(320px * var(--aspect)));
   container-type: inline-size; position: relative;
@@ -6396,6 +6416,231 @@ def studio_launch_options() -> dict:
         button_primary_text_color_dark="#ffffff",
     )
     return {"css": STUDIO_CSS, "theme": theme}
+
+
+def _live_timeline_payload(
+    captions: list[dict] | None,
+    fade_ms: float = 0,
+    fade_gap: float = 1.0,
+    ov_duration: float = 0,
+    ov_fade_ms: float = 0,
+    lyrics: str = "",
+) -> str:
+    placed = [row for row in (captions or []) if row.get("start") is not None and row.get("end") is not None]
+    placed.sort(key=lambda row: float(row["start"]))
+    cues = []
+    f_ms = max(0, int(fade_ms or 0))
+    f_gap = float(fade_gap or 1.0)
+    for idx, row in enumerate(placed):
+        start = float(row["start"])
+        end = float(row["end"])
+        fin = f_ms if (idx == 0 or start - float(placed[idx - 1]["end"]) >= f_gap) else 0
+        fout = f_ms if (idx + 1 == len(placed) or float(placed[idx + 1]["start"]) - end >= f_gap) else 0
+        dur_ms = max(0, round((end - start) * 1000))
+        if fin + fout > dur_ms > 0:
+            scale = dur_ms / (fin + fout)
+            fin = round(fin * scale)
+            fout = round(fout * scale)
+        cues.append({"start": start, "end": end, "text": str(row.get("text") or ""), "fin": fin, "fout": fout})
+    fallback_line = re.sub(r"^(?:\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]\s*)+", "", (lyrics or "").lstrip())
+    fallback_text = (fallback_line.splitlines() or ["공연 가사 자막"])[0][:100] or "공연 가사 자막"
+    payload = json.dumps(
+        {
+            "captions": cues,
+            "ov_duration": max(0.0, float(ov_duration or 0.0)),
+            "ov_fade_ms": max(0, int(ov_fade_ms or 0)),
+            "fallback_text": fallback_text,
+        },
+        ensure_ascii=False,
+    )
+    return f'<div id="studio-live-timeline-json" data-payload="{html.escape(payload, quote=True)}" style="display:none"></div>'
+
+
+STUDIO_LIVE_PREVIEW_JS = """() => {
+  if (window.__bandLyricLivePreviewInit) return;
+  window.__bandLyricLivePreviewInit = true;
+  let rafId = 0;
+  function parsePayload() {
+    const holder = document.getElementById('studio-live-timeline-json');
+    if (!holder) return null;
+    try { return JSON.parse(holder.getAttribute('data-payload') || '{}'); }
+    catch { return null; }
+  }
+  function syncOnce() {
+    const video = document.querySelector('#studio-live-video video');
+    const stage = document.querySelector('#studio-style-preview .subtitle-style-stage');
+    if (!video || !stage) return;
+    const data = parsePayload();
+    if (!data) return;
+    const t = Number(video.currentTime || 0);
+    const cues = Array.isArray(data.captions) ? data.captions : [];
+    const lyricEl = stage.querySelector('.subtitle-lyric-line');
+    if (lyricEl && cues.length > 0) {
+      let active = null;
+      for (const c of cues) {
+        if (t >= c.start && t <= c.end) { active = c; break; }
+      }
+      if (active) {
+        if (lyricEl.textContent !== active.text) lyricEl.textContent = active.text;
+        let op = 1.0;
+        const fin = (active.fin || 0) / 1000;
+        const fout = (active.fout || 0) / 1000;
+        if (fin > 0 && t - active.start < fin) op = Math.min(op, Math.max(0, (t - active.start) / fin));
+        if (fout > 0 && active.end - t < fout) op = Math.min(op, Math.max(0, (active.end - t) / fout));
+        lyricEl.style.opacity = String(op);
+      } else if (video.paused && t < 0.05) {
+        if (lyricEl.textContent !== cues[0].text) lyricEl.textContent = cues[0].text;
+        lyricEl.style.opacity = '0.75';
+      } else {
+        lyricEl.style.opacity = '0';
+      }
+    }
+    const ovEl = stage.querySelector('.subtitle-overlay-block');
+    if (ovEl && cues.length > 0) {
+      const ovDur = Number(data.ov_duration || 0);
+      const ovFade = Number(data.ov_fade_ms || 0) / 1000;
+      const totalEnd = ovDur > 0 ? ovDur : Math.max(Number(video.duration || 0), 60);
+      if (t > totalEnd) {
+        ovEl.style.opacity = '0';
+      } else {
+        let op = 1.0;
+        if (ovFade > 0 && t < ovFade) op = Math.min(op, Math.max(0, t / ovFade));
+        if (ovFade > 0 && totalEnd - t < ovFade) op = Math.min(op, Math.max(0, (totalEnd - t) / ovFade));
+        ovEl.style.opacity = String(op);
+      }
+    }
+  }
+  function tick() {
+    syncOnce();
+    const video = document.querySelector('#studio-live-video video');
+    if (video && !video.paused && !video.ended) {
+      rafId = requestAnimationFrame(tick);
+    } else {
+      rafId = 0;
+    }
+  }
+  function bindVideo() {
+    const video = document.querySelector('#studio-live-video video');
+    if (video && !video.__bandLyricBound) {
+      video.__bandLyricBound = true;
+      video.addEventListener('play', () => { if (!rafId) rafId = requestAnimationFrame(tick); });
+      video.addEventListener('pause', syncOnce);
+      video.addEventListener('seeked', syncOnce);
+      video.addEventListener('timeupdate', syncOnce);
+      video.addEventListener('loadeddata', syncOnce);
+    }
+    syncOnce();
+  }
+  const obs = new MutationObserver(() => bindVideo());
+  obs.observe(document.body, { childList: true, subtree: true });
+  bindVideo();
+}"""
+
+
+def _first_lyric_timestamp(captions: list[dict] | None) -> float:
+    placed = sorted(
+        (float(row["start"]) for row in (captions or []) if row.get("start") is not None),
+    )
+    return placed[0] + 0.05 if placed else 0.0
+
+
+def reapply_subtitle_style(
+    last_job: dict | None,
+    captions_data: list[dict] | None,
+    font: str | None,
+    font_size: float,
+    position: str,
+    margin_v: float,
+    primary_color: str | None,
+    outline_color: str | None,
+    outline: float,
+    shadow: float,
+    position_x: float,
+    position_y: float,
+    position_anchor: str,
+    shadow_blur: float,
+    fade_ms: float,
+    fade_gap: float,
+    shadow_style: str,
+    shadow_color: str | None,
+    burn_mp4: bool,
+    *overlay_args,
+):
+    if not last_job or not last_job.get("ass_path") or not last_job.get("video_path"):
+        return (
+            gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+            gr.update(value="먼저 '단일 영상' 탭에서 자막을 생성하세요.", visible=True),
+        )
+    placed = [row for row in (captions_data or []) if row.get("start") is not None and row.get("end") is not None]
+    if not placed:
+        return (
+            gr.skip(), gr.skip(), gr.skip(), gr.skip(),
+            gr.update(value="재적용할 자막 데이터가 없습니다.", visible=True),
+        )
+    placed.sort(key=lambda row: float(row["start"]))
+    cues = [
+        CaptionLine(
+            start=float(row["start"]),
+            end=float(row["end"]),
+            text=str(row.get("text") or ""),
+            score=float(row.get("score") or 0.0),
+            sync_text=str(row.get("sync_text") or ""),
+            timing_source=str(row.get("timing_source") or ""),
+            review_reason=str(row.get("review_reason") or ""),
+            lyric_index=int(row.get("lyric_index") or idx),
+        )
+        for idx, row in enumerate(placed, 1)
+    ]
+    ass_path = Path(last_job["ass_path"])
+    mp4_path = Path(last_job["mp4_path"])
+    video_path = Path(last_job["video_path"])
+    artist = str(last_job.get("artist") or "")
+    song_title = str(last_job.get("song_title") or "")
+    duration = float(last_job.get("duration") or 0.0)
+    frame_aspect = float(last_job.get("frame_aspect") or DEFAULT_FRAME_ASPECT)
+    overlay_cfg = _build_overlay_config(*overlay_args) if len(overlay_args) in (20, 22) else None
+    write_ass(
+        cues,
+        ass_path,
+        title=f"{artist} - {song_title}".strip(" -"),
+        font=(font or "").strip() or "Malgun Gothic",
+        font_size=int(font_size),
+        position=position,
+        primary_color=primary_color or "#FFFFFF",
+        outline_color=outline_color or "#000000",
+        outline=float(outline),
+        shadow=float(shadow),
+        margin_v=int(margin_v),
+        x_percent=float(position_x),
+        y_percent=float(position_y),
+        anchor=str(position_anchor),
+        frame_aspect=frame_aspect,
+        shadow_blur=float(shadow_blur),
+        fade_ms=int(fade_ms),
+        fade_gap=float(fade_gap),
+        overlay_config=_resolve_overlay_config(overlay_cfg, artist=artist, song_title=song_title),
+        video_duration=duration,
+        shadow_style=shadow_style,
+        shadow_color=shadow_color or "#000000",
+    )
+    if burn_mp4 and video_path.is_file():
+        encoder_note = burn_subtitles(video_path, ass_path, mp4_path)
+        msg = f"스타일 재적용 완료 ({encoder_note}) · MP4/ASS 업데이트됨"
+        return (
+            gr.update(value=str(ass_path), interactive=True),
+            gr.update(value=str(mp4_path), interactive=True),
+            str(mp4_path),
+            msg,
+            gr.update(value=msg, visible=True),
+        )
+    msg = "스타일 재적용 완료 · ASS 파일 업데이트됨"
+    return (
+        gr.update(value=str(ass_path), interactive=True),
+        gr.skip(),
+        gr.skip(),
+        msg,
+        gr.update(value=msg, visible=True),
+    )
 
 
 def _preview_shadow_css(
@@ -6679,7 +6924,7 @@ def _studio_status_only(status: str, reference_choices=None) -> tuple:
         gr.update(choices=reference_choices, value=None, visible=True)
         if reference_choices else skip
     )
-    return (skip, skip, skip, skip, status, skip, skip, skip, skip, skip, choices)
+    return (skip, skip, skip, skip, status, skip, skip, skip, skip, skip, skip, choices)
 
 
 def subtitle_worker_result(args: list) -> tuple | dict:
@@ -6708,6 +6953,7 @@ def create_subtitles_for_studio(request: gr.Request, *args):
     ass, srt, mp4, status, _preview = result
     captions = []
     draft_files = [None, None]
+    job_state = None
     if ass:
         job = Path(ass).parent
         metadata = json.loads((job / "alignment.json").read_text(encoding="utf-8"))
@@ -6716,11 +6962,23 @@ def create_subtitles_for_studio(request: gr.Request, *args):
             job / "original-draft.lrc", job / "timing-review.csv",
         )]
         captions = sorted([*captions, *metadata.get("unplaced_review", [])], key=lambda row: row["lyric_index"])
+        video_path = resolve_uploaded_path(args[0])
+        job_state = {
+            "job_dir": str(job),
+            "video_path": str(video_path) if video_path is not None else "",
+            "ass_path": str(ass),
+            "srt_path": str(srt) if srt else "",
+            "mp4_path": str(mp4 or (job / f"{Path(ass).stem}_subtitled.mp4")),
+            "artist": metadata.get("artist", ""),
+            "song_title": metadata.get("song_title", ""),
+            "duration": float(metadata.get("duration") or 0.0),
+            "frame_aspect": subtitle_frame_aspect(video_path) if video_path is not None else DEFAULT_FRAME_ASPECT,
+        }
     filter_mode = "전체"
     downloads = [gr.update(value=path, interactive=bool(path)) for path in (ass, srt, mp4)]
     extras = [gr.update(value=path, interactive=bool(path), visible=bool(path)) for path in draft_files]
     return (*downloads, mp4, status, captions, filter_mode, timeline_rows(captions, filter_mode), *extras,
-            gr.update(choices=[], value=None, visible=False))
+            job_state, gr.update(choices=[], value=None, visible=False))
 
 
 def create_subtitles_for_studio_with_overlay(request: gr.Request, *args):
@@ -7095,7 +7353,9 @@ def build_app() -> gr.Blocks:
                             interactive=False, max_height=210, column_widths=[50, 96, 96, 250, 96], elem_id="studio-timeline",
                         )
                         captions = gr.State([])
+                        last_job_state = gr.State(None)
                         seek = gr.Number(visible=False)
+                        live_seek = gr.Number(visible=False)
 
             with gr.Tab("일괄 처리"):
                 with gr.Row(elem_classes="studio-layout"):
@@ -7244,12 +7504,28 @@ def build_app() -> gr.Blocks:
                                     ov_duration = gr.Slider(label="표시 시간 (초, 0=영상 전체)", minimum=0, maximum=60, value=0, step=1)
                                     ov_fade_ms = gr.Slider(label="페이드 시간 (ms)", minimum=0, maximum=1500, value=400, step=50)
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
-                        gr.Markdown("## 스타일 미리보기", elem_classes="studio-heading")
-                        style_preview = gr.HTML(
-                            subtitle_style_preview(default_font, 48, "Bottom center", 70,
-                                                   "#FFFFFF", "#000000", 2.5, 2, "", shadow_blur=4.0),
-                            elem_id="studio-style-preview",
-                        )
+                        gr.Markdown("## 실시간 스타일 미리보기", elem_classes="studio-heading")
+                        with gr.Group(elem_id="studio-live-stage-box"):
+                            live_video = gr.Video(
+                                label="원본 영상",
+                                interactive=False,
+                                buttons=[],
+                                show_label=False,
+                                container=False,
+                                elem_id="studio-live-video",
+                                visible=False,
+                            )
+                            style_preview = gr.HTML(
+                                subtitle_style_preview(default_font, 48, "Bottom center", 70,
+                                                       "#FFFFFF", "#000000", 2.5, 2, "", shadow_blur=4.0),
+                                elem_id="studio-style-preview",
+                            )
+                        live_timeline_data = gr.HTML(_live_timeline_payload([]))
+                        with gr.Row(elem_classes="studio-actions"):
+                            seek_first_lyric = gr.Button("첫 가사 위치로", size="sm", min_width=110)
+                            reapply_burn = gr.Checkbox(label="MP4 다시 굽기", value=True, min_width=120, container=False)
+                            reapply_style_btn = gr.Button("현재 스타일로 다시 적용", variant="primary", min_width=160)
+                        reapply_status = gr.Textbox(label="스타일 적용 상태", lines=1, interactive=False, visible=False)
 
             with gr.Tab("정렬 · 저장 설정"):
                 with gr.Row(elem_classes="studio-layout"):
@@ -7321,15 +7597,33 @@ def build_app() -> gr.Blocks:
                     shadow_style, shadow_color, *overlay_cfg_inputs,
                 ],
                 outputs=[ass_file, srt_file, mp4_file, preview, status, captions, filter_mode, timeline,
-                         original_lrc_file, review_csv_file, reference_choice],
+                         original_lrc_file, review_csv_file, last_job_state, reference_choice],
                 show_progress="minimal",
+            ).then(
+                _live_timeline_payload,
+                inputs=[captions, fade_ms, fade_gap, ov_duration, ov_fade_ms, lyrics],
+                outputs=live_timeline_data,
+                queue=False,
+                show_progress="hidden",
             )
             reference_choice.input(
                 lambda url: url or gr.skip(), inputs=reference_choice, outputs=reference_youtube_url, queue=False,
             )
             stop.click(stop_subtitle_job, queue=False, show_progress="hidden")
             filter_mode.input(timeline_rows, inputs=[captions, filter_mode], outputs=timeline, queue=False)
-            video.change(subtitle_frame_aspect, inputs=video, outputs=frame_aspect, queue=False, show_progress="hidden")
+            video.change(
+                lambda v: (
+                    subtitle_frame_aspect(v),
+                    gr.update(
+                        value=str(resolve_uploaded_path(v)) if resolve_uploaded_path(v) else None,
+                        visible=bool(resolve_uploaded_path(v)),
+                    ),
+                ),
+                inputs=video,
+                outputs=[frame_aspect, live_video],
+                queue=False,
+                show_progress="hidden",
+            )
             position.change(
                 lambda value: (gr.update(visible=value in ("Top center", "Bottom center")), gr.update(visible=value == "Custom")),
                 inputs=position, outputs=[margin_v, custom_position], queue=False, show_progress="hidden",
@@ -7346,6 +7640,43 @@ def build_app() -> gr.Blocks:
                 fn=subtitle_style_preview, inputs=style_inputs, outputs=style_preview,
                 queue=False, show_progress="hidden",
             )
+            gr.on(
+                triggers=[component.change for component in (fade_ms, fade_gap, ov_duration, ov_fade_ms, lyrics)],
+                fn=_live_timeline_payload,
+                inputs=[captions, fade_ms, fade_gap, ov_duration, ov_fade_ms, lyrics],
+                outputs=live_timeline_data,
+                queue=False,
+                show_progress="hidden",
+            )
+            seek_first_lyric.click(
+                _first_lyric_timestamp,
+                inputs=captions,
+                outputs=live_seek,
+                queue=False,
+                show_progress="hidden",
+            ).then(
+                fn=None,
+                inputs=live_seek,
+                outputs=None,
+                queue=False,
+                js="""(time) => {
+                    const video = document.querySelector('#studio-live-video video');
+                    if (video && Number.isFinite(time) && time >= 0) video.currentTime = time;
+                }""",
+            )
+            reapply_style_btn.click(
+                reapply_subtitle_style,
+                inputs=[
+                    last_job_state, captions, font, font_size, position, margin_v,
+                    primary_color, outline_color, outline, shadow,
+                    position_x, position_y, position_anchor, shadow_blur,
+                    fade_ms, fade_gap, shadow_style, shadow_color, reapply_burn,
+                    *overlay_cfg_inputs,
+                ],
+                outputs=[ass_file, mp4_file, preview, status, reapply_status],
+                show_progress="minimal",
+            )
+            demo.load(fn=None, inputs=None, outputs=None, js=STUDIO_LIVE_PREVIEW_JS)
             timeline.select(selected_timestamp, inputs=[captions, filter_mode], outputs=seek, queue=False).then(
                 fn=None, inputs=seek, outputs=None, queue=False,
                 js="""(time) => {

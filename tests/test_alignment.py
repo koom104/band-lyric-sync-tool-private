@@ -1574,6 +1574,94 @@ class AlignmentTests(unittest.TestCase):
                 )
                 self.assertIn("rgba(128,0,255", prev)
 
+    def test_auto_fetched_plain_lyrics_splits_lines_even_under_blank_line_grouping(self):
+        plain = "첫 번째 줄 가사입니다\n두 번째 줄 가사입니다\n세 번째 줄 가사입니다\n네 번째 줄 가사입니다"
+        seen_blocks = []
+
+        def fake_align(blocks, *args, **kwargs):
+            seen_blocks.extend(blocks)
+            cues = [
+                app.CaptionLine(10.0 + i * 4.0, 13.0 + i * 4.0, b.text, 0.9, timing_source="draft-transcript", lyric_index=i + 1)
+                for i, b in enumerate(blocks)
+            ]
+            return cues, "ok"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            with (
+                patch.object(app, "prepare_reference_audio", side_effect=app.OfficialReferenceNotFound("skip")),
+                patch.object(app, "fetch_lrclib_synced_lyrics", return_value=("", "no lrclib")),
+                patch.object(app, "_fetch_auto_plain_lyrics", return_value=(plain, "Melon 가사")),
+                patch.object(app, "_cover_vocal_audio", return_value=job / "vocal.wav"),
+                patch.object(app, "align_cover_from_untimed_lyrics", side_effect=fake_align),
+            ):
+                captions, note = app.make_cover_captions(
+                    job / "video.mp4", None, "", "극동아시아타이거즈", "비냄새", "",
+                    "Blank-line blocks", "Line 1", True, "medium", "auto", False, 180.0, job,
+                )
+        self.assertEqual(len(seen_blocks), 4)
+        self.assertEqual([b.sync_text for b in seen_blocks], plain.splitlines())
+        self.assertEqual(len(captions), 4)
+        self.assertIn("Melon 가사", note)
+
+    def test_live_timeline_payload_and_reapply_subtitle_style(self):
+        captions_data = [
+            {"start": 10.0, "end": 12.0, "text": "첫 줄", "lyric_index": 1},
+            {"start": 12.2, "end": 14.0, "text": "둘째 줄", "lyric_index": 2},
+            {"start": None, "end": None, "text": "미배치", "lyric_index": 3},
+        ]
+        payload_html = app._live_timeline_payload(captions_data, fade_ms=300, fade_gap=1.0, ov_duration=15, ov_fade_ms=400)
+        self.assertIn("studio-live-timeline-json", payload_html)
+        unescaped = app.html.unescape(payload_html)
+        self.assertIn('"fin": 300, "fout": 0', unescaped)
+        self.assertIn('"fin": 0, "fout": 300', unescaped)
+        self.assertAlmostEqual(app._first_lyric_timestamp(captions_data), 10.05)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ass_path = root / "song.ass"
+            mp4_path = root / "song_subtitled.mp4"
+            vid_path = root / "video.mp4"
+            vid_path.write_bytes(b"fake")
+            last_job = {
+                "job_dir": str(root),
+                "video_path": str(vid_path),
+                "ass_path": str(ass_path),
+                "mp4_path": str(mp4_path),
+                "artist": "공원",
+                "song_title": "곰팡이",
+                "duration": 180.0,
+                "frame_aspect": 16 / 9,
+            }
+            ov_args = (
+                True, 50.0, 20.0, 10.0, "#FFFFFF", "#000000", 2.0, 2.0, 4.0, 0.0, 400,
+                "공연", "Malgun Gothic", 40, "{song_title}", "Malgun Gothic", 72, "{artist}", "Malgun Gothic", 42,
+                "Drop shadow", "#000000",
+            )
+            ass_upd, mp4_upd, prev_upd, status_txt, re_upd = app.reapply_subtitle_style(
+                last_job, captions_data, "Malgun Gothic", 56, "Custom", 70,
+                "#FFFF00", "#000000", 3.0, 2.0, 50.0, 82.0, "2", 4.0, 300, 1.0,
+                "Soft halo", "#112233", False, *ov_args,
+            )
+            self.assertEqual(ass_upd["value"], str(ass_path))
+            self.assertIn("ASS 파일 업데이트됨", status_txt)
+            self.assertTrue(re_upd["visible"])
+            ass_text = ass_path.read_text(encoding="utf-8-sig")
+            self.assertIn(r"\pos(960.00,885.60)", ass_text)
+            self.assertIn("곰팡이", ass_text)
+            self.assertIn("첫 줄", ass_text)
+
+            with patch.object(app, "burn_subtitles", return_value="QSV") as mock_burn:
+                _, mp4_upd2, prev_upd2, status2, _ = app.reapply_subtitle_style(
+                    last_job, captions_data, "Malgun Gothic", 56, "Bottom center", 70,
+                    "#FFFFFF", "#000000", 2.5, 2.0, 50.0, 90.0, "2", 4.0, 300, 1.0,
+                    "Drop shadow", "#000000", True, *ov_args,
+                )
+            mock_burn.assert_called_once_with(vid_path, ass_path, mp4_path)
+            self.assertEqual(mp4_upd2["value"], str(mp4_path))
+            self.assertEqual(prev_upd2, str(mp4_path))
+            self.assertIn("QSV", status2)
+
 
 if __name__ == "__main__":
     unittest.main()
