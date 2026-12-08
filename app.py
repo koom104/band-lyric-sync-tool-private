@@ -6421,12 +6421,36 @@ def _populate_batch_rows(files: list | None) -> list[list[str]]:
     return rows
 
 
+_active_batch_jobs: dict[str, Event] = {}
+_batch_jobs_lock = Lock()
+
+
+def stop_batch_job(request: gr.Request) -> None:
+    with _batch_jobs_lock:
+        stopped = _active_batch_jobs.get(request.session_hash)
+        if stopped is not None:
+            stopped.set()
+    if stopped is None:
+        gr.Info("중단할 일괄 작업이 없습니다.")
+    else:
+        gr.Info("일괄 작업을 중단하는 중입니다.")
+
+
 def _run_batch_subtitles(
+    request: gr.Request,
     rows: list[list[str]] | object,
     model_size: str,
     burn_video: bool,
     pre_roll: float,
     output_dir: str,
+    font: str,
+    font_size: int,
+    position: str,
+    margin_v: int,
+    primary_color: str,
+    outline_color: str,
+    outline: float,
+    shadow: float,
 ):
     import shutil
 
@@ -6434,61 +6458,76 @@ def _run_batch_subtitles(
     if not table:
         yield "처리할 영상이 없습니다.", []
         return
+    with _batch_jobs_lock:
+        if request.session_hash in _active_batch_jobs:
+            yield "이미 일괄 작업이 진행 중입니다.", []
+            return
+        stopped = _active_batch_jobs[request.session_hash] = Event()
+
     dest_dir = Path(output_dir.strip() or (DATA_ROOT / "batch_outputs"))
     dest_dir.mkdir(parents=True, exist_ok=True)
     logs: list[str] = []
     exported: list[str] = []
     total = len(table)
-    for idx, row in enumerate(table, 1):
-        video_path = str(row[0] if len(row) > 0 else "").strip()
-        artist_val = str(row[1] if len(row) > 1 else "").strip()
-        title_val = str(row[2] if len(row) > 2 else "").strip()
-        lang_val = str(row[3] if len(row) > 3 else "auto").strip() or "auto"
-        if not video_path or not Path(video_path).is_file():
-            logs.append(f"[{idx}/{total}] 건너뜀: 파일을 찾을 수 없음 ({video_path})")
-            yield "\n".join(logs), exported
-            continue
-        if not artist_val or not title_val:
-            logs.append(f"[{idx}/{total}] 건너뜀: 아티스트·곡 제목 필요 ({Path(video_path).name})")
-            yield "\n".join(logs), exported
-            continue
-        logs.append(f"[{idx}/{total}] 진행 중: {artist_val} - {title_val} ({Path(video_path).name})")
-        yield "\n".join(logs), exported
-        ref_url = ""
-        try:
-            try:
-                ass_p, srt_p, mp4_p, preview_or_err, _ = create_subtitles(
-                    video_path, None, ref_url, artist_val, title_val, "",
-                    "Every non-empty line", "All lines", COVER_MODE, 0.0, "",
-                    True, True, "Piecewise anchors", "Malgun Gothic", 48, "Bottom center", 70,
-                    "#FFFFFF", "#000000", 2.5, 1.0, model_size, lang_val,
-                    True, burn_video, "faster-whisper", 50, 90, "2", float(pre_roll),
-                    prompt_reference_choice=True,
-                )
-            except ReferenceChoiceRequired as choice_exc:
-                ref_url = choice_exc.choices[0][1]
-                ass_p, srt_p, mp4_p, preview_or_err, _ = create_subtitles(
-                    video_path, None, ref_url, artist_val, title_val, "",
-                    "Every non-empty line", "All lines", COVER_MODE, 0.0, "",
-                    True, True, "Piecewise anchors", "Malgun Gothic", 48, "Bottom center", 70,
-                    "#FFFFFF", "#000000", 2.5, 1.0, model_size, lang_val,
-                    True, burn_video, "faster-whisper", 50, 90, "2", float(pre_roll),
-                    prompt_reference_choice=False,
-                )
-            if not srt_p:
-                logs[-1] = f"[{idx}/{total}] 실패: {artist_val} - {title_val} ({preview_or_err})"
+    try:
+        for idx, row in enumerate(table, 1):
+            if stopped.is_set():
+                logs.append("사용자에 의해 일괄 작업이 중단되었습니다.")
+                yield "\n".join(logs), exported
+                break
+            video_path = str(row[0] if len(row) > 0 else "").strip()
+            artist_val = str(row[1] if len(row) > 1 else "").strip()
+            title_val = str(row[2] if len(row) > 2 else "").strip()
+            lang_val = str(row[3] if len(row) > 3 else "auto").strip() or "auto"
+            if not video_path or not Path(video_path).is_file():
+                logs.append(f"[{idx}/{total}] 건너뜀: 파일을 찾을 수 없음 ({video_path})")
                 yield "\n".join(logs), exported
                 continue
-            slug = safe_slug(f"{Path(video_path).stem}")
-            for src, suffix in ((srt_p, ".srt"), (ass_p, ".ass"), (mp4_p, "_subtitled.mp4")):
-                if src and Path(src).is_file():
-                    target = dest_dir / f"{slug}{suffix}"
-                    shutil.copy2(src, target)
-                    exported.append(str(target))
-            logs[-1] = f"[{idx}/{total}] 완료: {artist_val} - {title_val} -> {slug}"
-        except Exception as exc:
-            logs[-1] = f"[{idx}/{total}] 오류: {artist_val} - {title_val} ({exc})"
-        yield "\n".join(logs), exported
+            if not artist_val or not title_val:
+                logs.append(f"[{idx}/{total}] 건너뜀: 아티스트·곡 제목 필요 ({Path(video_path).name})")
+                yield "\n".join(logs), exported
+                continue
+            logs.append(f"[{idx}/{total}] 진행 중: {artist_val} - {title_val} ({Path(video_path).name})")
+            yield "\n".join(logs), exported
+            args = (
+                video_path, None, "", artist_val, title_val, "",
+                "Every non-empty line", "All lines", COVER_MODE, 0.0, "",
+                True, True, "Piecewise anchors", font, int(font_size), position, int(margin_v),
+                primary_color, outline_color, float(outline), float(shadow), model_size, lang_val,
+                True, burn_video, "faster-whisper", 50, 90, "2", float(pre_roll),
+            )
+            try:
+                result = _run_subtitle_worker(args, stopped)
+                if stopped.is_set() or result is None:
+                    logs[-1] = f"[{idx}/{total}] 중단됨: {artist_val} - {title_val}"
+                    yield "\n".join(logs), exported
+                    break
+                if isinstance(result, dict) and result.get("reference_choices"):
+                    ref_url = result["reference_choices"][0][1]
+                    args = (*args[:2], ref_url, *args[3:])
+                    result = _run_subtitle_worker(args, stopped)
+                    if stopped.is_set() or result is None:
+                        logs[-1] = f"[{idx}/{total}] 중단됨: {artist_val} - {title_val}"
+                        yield "\n".join(logs), exported
+                        break
+                ass_p, srt_p, mp4_p, preview_or_err, _ = result
+                if not srt_p:
+                    logs[-1] = f"[{idx}/{total}] 실패: {artist_val} - {title_val} ({preview_or_err})"
+                    yield "\n".join(logs), exported
+                    continue
+                slug = safe_slug(f"{Path(video_path).stem}")
+                for src, suffix in ((srt_p, ".srt"), (ass_p, ".ass"), (mp4_p, "_subtitled.mp4")):
+                    if src and Path(src).is_file():
+                        target = dest_dir / f"{slug}{suffix}"
+                        shutil.copy2(src, target)
+                        exported.append(str(target))
+                logs[-1] = f"[{idx}/{total}] 완료: {artist_val} - {title_val} -> {slug}"
+            except Exception as exc:
+                logs[-1] = f"[{idx}/{total}] 오류: {artist_val} - {title_val} ({exc})"
+            yield "\n".join(logs), exported
+    finally:
+        with _batch_jobs_lock:
+            _active_batch_jobs.pop(request.session_hash, None)
 
 
 def build_app() -> gr.Blocks:
@@ -6686,53 +6725,94 @@ def build_app() -> gr.Blocks:
             )
             with gr.Tab("일괄 처리"):
                 with gr.Row(elem_classes="studio-layout"):
-                    with gr.Column(scale=6, min_width=380, elem_classes="studio-settings"):
+                    with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
                         gr.Markdown("## 여러 영상 순차 자동 자막 생성", elem_classes="studio-heading")
-                        batch_videos = gr.File(
-                            label="공연 영상 여러 개 선택",
-                            file_count="multiple",
-                            file_types=["video"],
-                            type="filepath",
-                            height=115,
-                        )
-                        batch_table = gr.Dataframe(
-                            label="곡 정보 (아티스트·곡 제목을 입력하세요)",
-                            headers=["파일 경로", "아티스트", "곡 제목", "언어"],
-                            datatype=["str", "str", "str", "str"],
-                            interactive=True,
-                            max_height=240,
-                            value=[],
-                        )
-                        with gr.Row():
-                            batch_model = gr.Dropdown(
-                                label="Whisper 모델", choices=["small", "medium", "large-v3"], value="medium", min_width=110,
-                            )
-                            batch_preroll = gr.Slider(
-                                label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.15, step=0.05, min_width=120,
-                            )
-                            batch_burn = gr.Checkbox(label="MP4 굽기", value=True)
-                        with gr.Row():
-                            batch_out_dir = gr.Textbox(
-                                label="결과 저장 폴더",
-                                value=str(DATA_ROOT / "batch_outputs"),
-                                scale=3,
-                            )
-                            batch_start = gr.Button("일괄 시작", variant="primary", scale=1)
-                    with gr.Column(scale=5, min_width=320, elem_classes="studio-result"):
+                        with gr.Tabs(elem_classes="studio-tabs"):
+                            with gr.Tab("곡 목록"):
+                                batch_videos = gr.File(
+                                    label="공연 영상 여러 개 선택",
+                                    file_count="multiple",
+                                    file_types=["video"],
+                                    type="filepath",
+                                    height=115,
+                                )
+                                batch_table = gr.Dataframe(
+                                    label="곡 정보 (아티스트·곡 제목을 입력하세요)",
+                                    headers=["파일 경로", "아티스트", "곡 제목", "언어"],
+                                    datatype=["str", "str", "str", "str"],
+                                    interactive=True,
+                                    max_height=220,
+                                    value=[],
+                                )
+                            with gr.Tab("스타일"):
+                                batch_style_preview = gr.HTML(
+                                    subtitle_style_preview(default_font, 48, "Bottom center", 70,
+                                                           "#FFFFFF", "#000000", 2.5, 1, ""),
+                                )
+                                batch_font = gr.Dropdown(
+                                    label="설치된 글꼴", value=default_font, allow_custom_value=True,
+                                    choices=list(font_choices),
+                                )
+                                with gr.Row():
+                                    batch_font_size = gr.Slider(label="글자 크기", minimum=24, maximum=96, value=48, step=1)
+                                    batch_margin_v = gr.Slider(label="세로 여백", minimum=0, maximum=270, value=70, step=1)
+                                batch_position = gr.Dropdown(
+                                    label="자막 위치",
+                                    choices=[("하단 중앙", "Bottom center"), ("화면 중앙", "Middle center"),
+                                             ("상단 중앙", "Top center")],
+                                    value="Bottom center",
+                                )
+                                with gr.Row():
+                                    batch_primary_color = gr.ColorPicker(label="글자 색상", value="#FFFFFF")
+                                    batch_outline_color = gr.ColorPicker(label="테두리 색상", value="#000000")
+                                    batch_outline = gr.Slider(label="테두리", minimum=0, maximum=8, value=2.5, step=0.5)
+                                    batch_shadow = gr.Slider(label="그림자", minimum=0, maximum=6, value=1, step=0.5)
+                            with gr.Tab("설정"):
+                                with gr.Row():
+                                    batch_model = gr.Dropdown(
+                                        label="Whisper 모델", choices=["small", "medium", "large-v3"], value="medium",
+                                    )
+                                    batch_preroll = gr.Slider(
+                                        label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.15, step=0.05,
+                                    )
+                                batch_out_dir = gr.Textbox(
+                                    label="결과 저장 폴더",
+                                    value=str(DATA_ROOT / "batch_outputs"),
+                                )
+                        with gr.Row(elem_classes="studio-actions"):
+                            batch_burn = gr.Checkbox(label="MP4 굽기", value=True, min_width=95, container=False)
+                            batch_start = gr.Button("일괄 시작", variant="primary", elem_id="studio-generate")
+                            batch_stop = gr.Button("중단", elem_id="studio-stop")
+                    with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
                         gr.Markdown("## 일괄 처리 현황", elem_classes="studio-heading")
-                        batch_status = gr.Textbox(label="진행 로그", lines=9, max_lines=12, interactive=False)
-                        batch_outputs = gr.File(label="생성된 파일", interactive=False, height=210)
+                        batch_status = gr.Textbox(label="진행 로그", lines=10, max_lines=14, interactive=False)
+                        batch_outputs = gr.File(label="생성된 파일", interactive=False, height=230)
                 batch_videos.change(
                     _populate_batch_rows,
                     inputs=[batch_videos],
                     outputs=[batch_table],
                     queue=False,
                 )
+                batch_style_inputs = [
+                    batch_font, batch_font_size, batch_position, batch_margin_v,
+                    batch_primary_color, batch_outline_color, batch_outline, batch_shadow,
+                    gr.State(""), gr.State(50), gr.State(90), gr.State("2"), frame_aspect,
+                ]
+                gr.on(
+                    triggers=[c.change for c in batch_style_inputs[:8]],
+                    fn=subtitle_style_preview, inputs=batch_style_inputs, outputs=batch_style_preview,
+                    queue=False, show_progress="hidden",
+                )
                 batch_start.click(
                     _run_batch_subtitles,
-                    inputs=[batch_table, batch_model, batch_burn, batch_preroll, batch_out_dir],
+                    inputs=[
+                        batch_table, batch_model, batch_burn, batch_preroll, batch_out_dir,
+                        batch_font, batch_font_size, batch_position, batch_margin_v,
+                        batch_primary_color, batch_outline_color, batch_outline, batch_shadow,
+                    ],
                     outputs=[batch_status, batch_outputs],
                 )
+                batch_stop.click(stop_batch_job, queue=False, show_progress="hidden")
     return demo
 
 
