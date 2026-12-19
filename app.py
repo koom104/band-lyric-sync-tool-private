@@ -2890,6 +2890,17 @@ def _legacy_dtw_time_map(
     return _path_to_time_axes(path[:, 0], path[:, 1], feature_rate)
 
 
+def _first_audio_entry(audio: np.ndarray, sample_rate: int) -> float:
+    frame_size = max(1, round(sample_rate * 0.01))
+    frames = len(audio) // frame_size
+    if not frames:
+        return 0.0
+    levels = np.sqrt(np.mean(audio[:frames * frame_size].reshape(frames, frame_size) ** 2, axis=1))
+    threshold = max(0.0007, min(0.005, float(levels.max()) * 0.007))
+    audible = np.flatnonzero(levels >= threshold)
+    return float(audible[0] * frame_size / sample_rate) if audible.size else 0.0
+
+
 def _music_sync_features(
     audio: np.ndarray,
     sample_rate: int,
@@ -3370,6 +3381,9 @@ def build_dtw_time_map(reference_audio: Path, performance_audio: Path, work_dir:
         "chroma_shift": chroma_shift,
         "performance_lead_in_seconds": lead_in,
         "performance_lead_out_seconds": lead_out,
+        "performance_song_start_seconds": map_reference_time(
+            _first_audio_entry(y_ref, sample_rate), ref_axis, perf_axis, y_perf.size / sample_rate + lead_in,
+        ),
         "multiscale_quality": (
             multiscale_quality if np.isfinite(multiscale_quality) else None
         ),
@@ -4493,13 +4507,13 @@ def _performance_edge_lengths(video: Path, job: Path, duration: float) -> tuple[
     lead_in = lead_out = 0.0
     if diagnostics.is_file():
         info = json.loads(diagnostics.read_text(encoding="utf-8"))
-        lead_in = float(info.get("performance_lead_in_seconds") or 0.0)
+        lead_in = float(info.get("performance_song_start_seconds", info.get("performance_lead_in_seconds")) or 0.0)
         lead_out = float(info.get("performance_lead_out_seconds") or 0.0)
-    if not lead_in or not lead_out:
-        quiet_in, quiet_out = _quiet_video_edges(video, duration)
-        lead_in = lead_in or quiet_in
-        lead_out = lead_out or quiet_out
-    return lead_in, lead_out
+    quiet_in, quiet_out = _quiet_video_edges(video, duration)
+    # A short vocal or instrument pickup can precede the corresponding reference section.
+    if not lead_in or 0 < quiet_in <= lead_in <= quiet_in + SONG_TRIM_BEFORE:
+        lead_in = quiet_in
+    return lead_in, lead_out or quiet_out
 
 
 def _song_trim_bounds(
@@ -7065,13 +7079,12 @@ def _create_subtitles_impl(
             encoding="utf-8",
         )
 
-    song_start = edges[0] - (trim_info["start"] if trim_info else 0.0) if edges[0] > 0 else min(
-        (cue.start for cue in captions), default=0.0,
-    )
+    song_start = max(0.0, edges[0] - (trim_info["start"] if trim_info else 0.0))
     title_start = max(0.0, song_start - SONG_TRIM_BEFORE)
     if trim_song or overlay_config is not None:
         metadata = json.loads(meta_path.read_text(encoding="utf-8"))
         metadata["title_start"] = title_start
+        metadata["song_start"] = song_start
         if trim_song:
             metadata.update(
                 duration=duration, captions=[caption.__dict__ for caption in captions],
@@ -7367,7 +7380,7 @@ def reapply_subtitle_style(
         video_duration=duration,
         shadow_style=shadow_style,
         shadow_color=shadow_color or "#000000",
-        overlay_start=float(last_job.get("title_start", max(0.0, cues[0].start - SONG_TRIM_BEFORE))),
+        overlay_start=float(last_job.get("title_start") or 0.0),
     )
     if burn_mp4 and video_path.is_file():
         encoder_note = burn_subtitles(video_path, ass_path, mp4_path)
@@ -7725,9 +7738,7 @@ def create_subtitles_for_studio(request: gr.Request, *args):
             "artist": metadata.get("artist", ""),
             "song_title": metadata.get("song_title", ""),
             "duration": float(metadata.get("duration") or 0.0),
-            "title_start": metadata.get("title_start", max(0.0, min(
-                (row["start"] for row in captions if row.get("start") is not None), default=0.0,
-            ) - SONG_TRIM_BEFORE)),
+            "title_start": max(0.0, float(metadata.get("song_start") or 0.0) - SONG_TRIM_BEFORE),
             "frame_aspect": subtitle_frame_aspect(video_path) if video_path is not None else DEFAULT_FRAME_ASPECT,
         }
     filter_mode = "전체"

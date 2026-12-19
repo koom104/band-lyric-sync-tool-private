@@ -1931,6 +1931,32 @@ class AlignmentTests(unittest.TestCase):
                 with self.subTest(edges=edges), patch.object(app, "_quiet_video_edges", return_value=edges):
                     self.assertEqual(app._song_trim_bounds(video, job, 30.0, []), expected)
 
+    def test_reference_entry_uses_earliest_audible_part_in_the_full_mix(self):
+        import numpy as np
+
+        rate = 8000
+        for first_part, second_part in ((0.6, 1.4), (1.4, 0.6), (0, 1.4)):
+            with self.subTest(first_part=first_part, second_part=second_part):
+                t = np.arange(2 * rate) / rate
+                mix = 0.08 * np.sin(2 * np.pi * 220 * t) * (t >= first_part)
+                mix += 0.08 * np.sin(2 * np.pi * 440 * t) * (t >= second_part)
+                self.assertAlmostEqual(app._first_audio_entry(mix, rate), min(first_part, second_part), places=2)
+
+    def test_opening_pickup_in_the_mix_can_precede_the_reference_cue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            diagnostics = job / "dtw" / "alignment_candidates.json"
+            diagnostics.parent.mkdir()
+            diagnostics.write_text(json.dumps({
+                "performance_lead_in_seconds": 12,
+                "performance_song_start_seconds": 13,
+                "performance_lead_out_seconds": 8,
+            }), encoding="utf-8")
+            with patch.object(app, "_quiet_video_edges", return_value=(10, 0)):
+                self.assertEqual(app._performance_edge_lengths(Path("clip.mp4"), job, 30), (10, 8))
+            with patch.object(app, "_quiet_video_edges", return_value=(2, 0)):
+                self.assertEqual(app._performance_edge_lengths(Path("clip.mp4"), job, 30), (13, 8))
+
     def test_melon_recovers_unambiguous_long_cover_title_with_a_misplaced_word(self):
         entered = "저물어가는 하늘 아래 너 우리가 걸어가던"
         original = "저물어가는 하늘 아래 우리가 걸어가던 길"
