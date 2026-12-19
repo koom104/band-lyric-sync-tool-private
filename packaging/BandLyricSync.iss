@@ -1,7 +1,7 @@
 #define AppName "Band Lyric Sync"
 #define AppPublisher "koom104"
 #ifndef AppVersion
-  #define AppVersion "0.4.1"
+  #define AppVersion "0.6.0"
 #endif
 #ifndef SourceRoot
   #define SourceRoot "..\build\BandLyricSync-portable"
