@@ -1517,6 +1517,45 @@ class AlignmentTests(unittest.TestCase):
             self.assertIn("3/4줄", status)
             self.assertTrue((job / "unplaced_reference_lyrics.json").is_file())
 
+    def test_untimed_cover_keeps_first_pass_anchors_after_sparse_recheck(self):
+        lines = ("first verse", "follow the trail", "over the river", "sing it again", "sing it again")
+        blocks = [app.LyricBlock(line, line) for line in lines]
+        starts = [10, 13, 17, 43, 46]
+        first = [app.CaptionLine(start, start + 2, line, sync_text=line) for line, start in zip(lines, starts)]
+        last = [first[0], *[app.CaptionLine(0, 0, line) for line in lines[1:]]]
+        primary = [{"issues": ["uncertain opening word"]}, *[{"issues": []} for _ in lines[1:]]]
+        retry = [{"issues": []}, *[{"issues": ["invalid timing"]} for _ in lines[1:]]]
+        placed, unplaced = app._merge_direct_cover_trials(blocks, first, primary, last, retry)
+        self.assertEqual([(cue.lyric_index, cue.start) for cue in placed], [(1, 10), (2, 13), (3, 17)])
+        self.assertEqual([row["lyric_index"] for row in unplaced], [4, 5])
+
+    def test_automatic_reference_reuses_aligned_audio_without_searching_youtube(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            previous = root / "previous" / "youtube_reference"
+            previous.mkdir(parents=True)
+            media = previous / "reference_download.webm"
+            media.write_bytes(b"audio fixture")
+            previous.joinpath("reference_download.info.json").write_text(
+                json.dumps({"artist": "Artist", "track": "Song"}), encoding="utf-8",
+            )
+            prepare = root / "next"
+            prepare.mkdir()
+            with (
+                patch.object(app, "DATA_ROOT", root),
+                patch.object(app, "_is_official_reference", return_value=True),
+                patch.object(app, "_youtube_search_reference") as search,
+                patch.object(app, "extract_alignment_audio") as extract,
+            ):
+                app._remember_aligned_reference(previous.parent, "Artist", "Song")
+                reference, status, artist, title = app.prepare_reference_audio(None, "", "Artist", "Song", prepare)
+            search.assert_not_called()
+            extract.assert_called_once()
+            self.assertEqual((artist, title), ("Artist", "Song"))
+            self.assertEqual(reference, prepare / "reference_22050.wav")
+            self.assertIn("공식 원곡 재사용", status)
+            self.assertEqual(prepare.joinpath("youtube_reference", media.name).read_bytes(), media.read_bytes())
+
     def test_artist_aliases_discovers_bilingual_youtube_artist(self):
         rows = [
             {"title": "윤하(YOUNHA) - 오르트구름", "channel": "Official", "uploader": "Official"},

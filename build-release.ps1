@@ -1,6 +1,6 @@
 ﻿param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = "0.6.0",
+    [string]$Version = "0.6.1",
     [string]$CompilerPath,
     [switch]$SkipDependencies,
     [switch]$SkipArchive,

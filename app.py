@@ -728,7 +728,7 @@ def _youtube_search_reference(artist: str, song_title: str, *, include_restricte
         if verified or official_videos:
             return verified or list(official_videos.values())
         restricted = []
-        if catalog_names or include_restricted:
+        if catalog_names or include_restricted or search_errors:
             available, restricted = _indexed_youtube_references(
                 [*catalog_names, (artist, song_title)], artist_keys, title_keys,
             )
@@ -835,6 +835,24 @@ def prepare_reference_audio(
         if not reference_youtube_url:
             if not artist or not song_title:
                 raise OfficialReferenceNotFound("원곡을 자동으로 찾으려면 아티스트와 곡 제목을 입력하세요.")
+            cached = _reference_cache_dir(artist, song_title)
+            cached_info = cached / "reference_download.info.json"
+            try:
+                metadata = json.loads(cached_info.read_text(encoding="utf-8"))
+                media = next(path for path in cached.glob("reference_download.*") if path.suffix != ".json")
+                artist_keys = _reference_names(artist, channel=True)
+                title_keys = _reference_names(song_title)
+                if _is_official_reference(metadata, artist_keys, title_keys, allow_music_video=True):
+                    reference_wav = work_dir / "reference_22050.wav"
+                    extract_alignment_audio(media, reference_wav)
+                    youtube_dir = work_dir / "youtube_reference"
+                    youtube_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(media, youtube_dir)
+                    shutil.copy2(cached_info, youtube_dir)
+                    found_artist, found_title = _reference_metadata_from_payload(metadata, artist, song_title)
+                    return reference_wav, "이전에 정렬을 확인한 공식 원곡 재사용", found_artist, found_title
+            except (OSError, RuntimeError, ValueError, StopIteration):
+                pass
             matches = _youtube_search_reference(artist, song_title)
             if not matches:
                 raise OfficialReferenceNotFound("확인 가능한 YouTube 공식 원곡을 찾지 못했습니다.")
@@ -859,6 +877,41 @@ def prepare_reference_audio(
     reference_wav = work_dir / "reference_22050.wav"
     extract_alignment_audio(source, reference_wav)
     return reference_wav, source_note, lookup_artist, lookup_title
+
+
+def _reference_cache_dir(artist: str, title: str) -> Path:
+    key = json.dumps([normalize_for_lyric_match(artist), normalize_for_lyric_match(title)], ensure_ascii=False)
+    return DATA_ROOT / "cache" / "aligned-references" / hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _remember_aligned_reference(job: Path, artist: str, title: str) -> None:
+    if not (artist and title):
+        return
+    target = _reference_cache_dir(artist, title)
+    if target.exists():
+        return
+    source = job / "youtube_reference"
+    info = next(source.glob("reference_download*.info.json"), None)
+    if info is None:
+        return
+    try:
+        payload = json.loads(info.read_text(encoding="utf-8"))
+        if not _is_official_reference(
+            payload, _reference_names(artist, channel=True), _reference_names(title), allow_music_video=True,
+        ):
+            return
+        media = _reference_demucs_input(job / "reference_22050.wav", None, job)
+        if media.parent != source or not media.name.startswith("reference_download."):
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix="prepare-") as directory:
+            candidate = Path(directory) / "reference"
+            candidate.mkdir()
+            shutil.copy2(media, candidate)
+            shutil.copy2(info, candidate / "reference_download.info.json")
+            candidate.rename(target)
+    except (OSError, ValueError):
+        pass
 
 
 @lru_cache(maxsize=1)
@@ -5889,21 +5942,18 @@ def align_cover_from_untimed_lyrics(
     blocks: list[LyricBlock], audio: Path, job: Path, duration: float, model_size: str, language: str,
 ) -> tuple[list[CaptionLine], str]:
     captions, diagnostics, device = _estimate_untimed_alignment(blocks, audio, job, duration, model_size, language)
-    uncertain = [item for item in diagnostics if item["issues"]]
-    if uncertain:
-        draft_cues, draft_diag, device = _estimate_untimed_alignment(
-            blocks, audio, job, duration, model_size, language, draft=True,
-        )
-        usable, unplaced = _reference_draft_candidates(draft_cues, draft_diag, allow_partial=True)
-        usable = [
-            replace(
-                cue,
-                review_reason="",
-                timing_source="vocal" if cue.timing_source == "draft-transcript" else "context-vocal",
-                end=min(cue.end, usable[idx + 1].start) if idx + 1 < len(usable) else cue.end,
+    if any(item["issues"] for item in diagnostics):
+        retry_note = ""
+        try:
+            retry, retry_reports, device = _estimate_untimed_alignment(
+                blocks, audio, job, duration, model_size, language, draft=True,
             )
-            for idx, cue in enumerate(usable)
-        ]
+        except (gr.Error, OSError, RuntimeError, ValueError):
+            retry, retry_reports = [], []
+            retry_note = " · 추가 보컬 확인 실패"
+        usable, unplaced = _merge_direct_cover_trials(blocks, captions, diagnostics, retry, retry_reports)
+        if not usable:
+            raise gr.Error("공연 보컬에서 가사 시각을 확인하지 못했습니다. 원곡 음원이나 시간 가사(LRC)를 지정하세요.")
         if unplaced:
             (job / "unplaced_reference_lyrics.json").write_text(
                 json.dumps(unplaced, ensure_ascii=False), encoding="utf-8",
@@ -5911,7 +5961,8 @@ def align_cover_from_untimed_lyrics(
         validate_caption_sequence(usable, len(usable))
         return (
             usable,
-            f"공연 보컬 구간 정렬 {len(usable)}/{len(blocks)}줄 · 미배치 {len(unplaced)}줄 ({model_size}, {device.upper()})",
+            f"공연 보컬 구간 정렬 {len(usable)}/{len(blocks)}줄 · 미배치 {len(unplaced)}줄 "
+            f"({model_size}, {device.upper()}){retry_note}",
         )
     captions = [
         replace(caption, end=min(caption.end, captions[index + 1].start))
@@ -5920,6 +5971,52 @@ def align_cover_from_untimed_lyrics(
     ]
     validate_caption_sequence(captions, len(blocks))
     return captions, f"가사 원문 정렬 {len(captions)}/{len(blocks)}줄 · 두 번 검증 ({model_size}, {device.upper()})"
+
+
+def _merge_direct_cover_trials(blocks, first, first_reports, retry, retry_reports):
+    keys = [normalize_for_lyric_match(block.sync_text) for block in blocks]
+    counts = Counter(keys)
+    confirmed = {i: cue for i, (cue, row) in enumerate(zip(retry, retry_reports, strict=True))
+                 if not row["issues"] and cue.end - cue.start >= 0.16}
+    candidates = {i: cue for i, (cue, row) in enumerate(zip(first, first_reports, strict=True))
+                  if not row["issues"] and cue.end - cue.start >= 0.16}
+    group = []
+    groups = [group]
+    for i, cue in candidates.items():
+        if group and (i - group[-1] > 3 or cue.start - candidates[group[-1]].end > 9):
+            group = []
+            groups.append(group)
+        group.append(i)
+
+    accepted = dict(confirmed)
+    for group in groups:
+        # A sequence of the same repeated words can match the wrong chorus.
+        if not any(counts[keys[i]] == 1 or (
+            i in confirmed and abs(confirmed[i].start - candidates[i].start) <= 0.8
+        ) for i in group):
+            continue
+        for i in group:
+            cue = candidates[i]
+            before = max((anchor.start for j, anchor in accepted.items() if j < i), default=-1.0)
+            after = min((anchor.start for j, anchor in accepted.items() if j > i), default=float("inf"))
+            if i not in accepted and before + 0.16 <= cue.start <= after - 0.16:
+                accepted[i] = cue
+
+    placed = []
+    for i, cue in sorted(accepted.items()):
+        if placed and cue.start < placed[-1].start + 0.16:
+            continue
+        if placed and cue.start < placed[-1].end:
+            placed[-1] = replace(placed[-1], end=cue.start)
+        placed.append(replace(cue, lyric_index=i + 1, review_reason="",
+                              timing_source="context-vocal" if i in confirmed else "vocal"))
+    indices = {cue.lyric_index for cue in placed}
+    unplaced = [
+        {"lyric_index": i, "text": block.text, "start": None, "end": None,
+         "review_reason": "공연에서 이 가사의 시각을 확인하지 못함"}
+        for i, block in enumerate(blocks, 1) if i not in indices
+    ]
+    return placed, unplaced
 
 
 REFERENCE_REVIEW_REASONS = {
@@ -6305,22 +6402,7 @@ def make_cover_captions(
             notes.append(f"원곡 LRC 초안 {len(baseline)}/{len(blocks)}줄 ({model_size}, {device.upper()})")
         elif not baseline:
             vocal_audio = _cover_vocal_audio(video, job, separate_first, notes)
-            try:
-                captions, note = align_cover_from_untimed_lyrics(
-                    blocks, vocal_audio, job, duration, model_size, language
-                )
-            except gr.Error:
-                if not fill_unplaced:
-                    raise
-                captions = align_blocks_by_activity(
-                    blocks, vocal_audio, job / "cover_activity", duration,
-                )
-                note = f"공연 발성 구간 기준 전체 배치 {len(captions)}줄"
-            if fill_unplaced and len(captions) < len(blocks):
-                captions = _fill_unplaced_cover_captions(
-                    [CaptionLine(0.0, 0.0, b.text, sync_text=b.sync_text, lyric_index=i) for i, b in enumerate(blocks, 1)],
-                    captions, duration, vocal_regions=_separated_vocal_regions(vocal_audio),
-                )
+            captions, note = align_cover_from_untimed_lyrics(blocks, vocal_audio, job, duration, model_size, language)
             return captions, " / ".join([note, *notes])
 
     validate_caption_sequence(baseline, len(baseline))
@@ -6335,6 +6417,7 @@ def make_cover_captions(
             baseline, note = warp_captions_with_dtw(
                 baseline, reference_audio, performance_audio, job, duration, isolate=True
             )
+            _remember_aligned_reference(job, input_artist, input_song_title)
             # Windowed audio activity and recognized word times have limited onset precision.
             reference_tolerance = 0.35
             notes.append(note)
@@ -6351,23 +6434,10 @@ def make_cover_captions(
                 raise gr.Error(f"원곡 시간은 만들었지만 공연으로 옮기지 못해 내보내지 않았습니다. {exc}") from exc
             if original_draft is not None or catalog:
                 vocal_audio = _cover_vocal_audio(video, job, separate_first, notes)
-                fallback_blocks = [LyricBlock(c.text, c.sync_text) for c in baseline]
-                try:
-                    captions, note = align_cover_from_untimed_lyrics(
-                        fallback_blocks, vocal_audio, job, duration, model_size, language,
-                    )
-                except gr.Error:
-                    if not fill_unplaced:
-                        raise
-                    captions = align_blocks_by_activity(
-                        fallback_blocks, vocal_audio, job / "cover_activity", duration,
-                    )
-                    note = f"공연 발성 구간 기준 전체 배치 {len(captions)}줄"
-                if fill_unplaced and len(captions) < len(fallback_blocks):
-                    captions = _fill_unplaced_cover_captions(
-                        [replace(c, lyric_index=i, timing_source="") for i, c in enumerate(baseline, 1)],
-                        captions, duration, vocal_regions=_separated_vocal_regions(vocal_audio),
-                    )
+                fallback_blocks = draft_blocks or [LyricBlock(c.text, c.sync_text) for c in baseline]
+                captions, note = align_cover_from_untimed_lyrics(
+                    fallback_blocks, vocal_audio, job, duration, model_size, language,
+                )
                 return captions, " / ".join([f"원곡 길이 차이로 공연 보컬 직접 정렬 ({exc})", note, *notes])
             reference_mapping_failed = True
             notes.append(f"원곡 오디오 정렬 생략: {exc}")
