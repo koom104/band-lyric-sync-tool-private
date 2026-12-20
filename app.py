@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -19,9 +21,10 @@ import wave
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from threading import Event, Lock
 from types import MethodType
@@ -69,9 +72,6 @@ if len(sys.argv) == 4 and sys.argv[1] == "--vocal-timing-worker":
     except (ImportError, KeyError, RuntimeError, OSError, ValueError) as exc:
         _vocal_worker_startup_error = str(exc)
 
-import gradio as gr
-import numpy as np
-
 ROOT = Path(__file__).resolve().parent
 _configured_data_root = os.environ.get("BAND_LYRIC_SYNC_DATA_DIR", "").strip()
 if _configured_data_root:
@@ -80,11 +80,17 @@ elif (ROOT / ".venv").exists():
     DATA_ROOT = ROOT
 else:
     DATA_ROOT = Path(os.environ.get("LOCALAPPDATA", ROOT)) / "BandLyricSync"
+os.environ.setdefault("GRADIO_TEMP_DIR", str(DATA_ROOT / "uploads"))
+
+import gradio as gr
+import numpy as np
+
 JOBS = DATA_ROOT / "jobs"
 JOBS.mkdir(parents=True, exist_ok=True)
 COVER_MODE = "Cover vocal anchors"
 DEFAULT_FRAME_ASPECT = 16 / 9
 ASS_HEIGHT = 1080
+DEFAULT_TITLE_SIZES = (36, 78, 40)
 PRESET_ALIGNMENTS = {"Bottom center": 2, "Middle center": 5, "Top center": 8}
 
 
@@ -247,28 +253,20 @@ def subtitle_frame_aspect(video_file: object) -> float:
         return DEFAULT_FRAME_ASPECT
 
 
-def style_preview_frame(video_file: object):
-    video = resolve_uploaded_path(video_file)
-    if video is None:
-        return DEFAULT_FRAME_ASPECT, gr.update(value=None, visible=False)
+@lru_cache(maxsize=3)
+def _style_preview_frame(video: Path, modified_at: int) -> tuple[bytes, float]:
     aspect = subtitle_frame_aspect(video)
-    try:
-        from PIL import Image
-
-        timestamp = min(5.0, max(0.0, ffprobe_duration(video) - 0.2))
-        width = max(1, round(min(960, 540 * aspect)))
-        height = max(1, round(width / aspect))
-        with tempfile.TemporaryDirectory(prefix="band-style-frame-") as directory:
-            thumbnail = Path(directory) / "frame.png"
-            run([
-                "ffmpeg", "-nostdin", "-y", "-ss", str(timestamp), "-i", str(video),
-                "-map", "0:V:0", "-frames:v", "1", "-vf", f"scale={width}:{height},setsar=1",
-                str(thumbnail),
-            ])
-            with Image.open(thumbnail) as frame:
-                return aspect, gr.update(value=frame.copy(), visible=True)
-    except (OSError, RuntimeError, ValueError):
-        return aspect, gr.update(value=None, visible=False)
+    timestamp = min(5.0, max(0.0, ffprobe_duration(video) - 0.2))
+    width = max(1, round(min(1920, 1080 * aspect)))
+    height = max(1, round(width / aspect))
+    with tempfile.TemporaryDirectory(prefix="band-style-frame-") as directory:
+        thumbnail = Path(directory) / "frame.png"
+        run([
+            "ffmpeg", "-nostdin", "-y", "-ss", str(timestamp), "-i", str(video),
+            "-map", "0:V:0", "-frames:v", "1", "-vf", f"scale={width}:{height},setsar=1",
+            str(thumbnail),
+        ])
+        return thumbnail.read_bytes(), aspect
 
 
 def extract_alignment_audio(media: Path, wav: Path) -> None:
@@ -1779,11 +1777,11 @@ def _catalog_captions(lrc: str, duration: float, overrides: list[tuple[str, str]
     return cues
 
 
-def autocomplete_lrclib_fields(
+def lookup_lrclib_metadata(
     artist: str | None,
     song_title: str | None,
     reference_youtube_url: str | None,
-) -> tuple[str, str, str]:
+) -> str:
     artist = (artist or "").strip()
     song_title = (song_title or "").strip()
     reference_youtube_url = (reference_youtube_url or "").strip()
@@ -1827,15 +1825,11 @@ def autocomplete_lrclib_fields(
         lookup([(name, track, "음악 카탈로그") for name, track in _lyric_metadata_pairs(artist, song_title)])
 
     if not ranked_matches:
-        return artist, song_title, statuses[-1] if statuses else "LRCLIB 후보를 찾지 못했습니다."
+        return statuses[-1] if statuses else "LRCLIB 후보를 찾지 못했습니다."
     confidence, record, source = max(ranked_matches, key=lambda item: item[0])
     found_artist = str(record.get("artistName") or artist)
     track = str(record.get("trackName") or song_title)
-    return (
-        found_artist,
-        track,
-        f'LRCLIB 입력 자동완성({source}): "{found_artist} - {track}" / confidence {confidence:.2f}',
-    )
+    return f'LRCLIB 검색 결과({source}): "{found_artist} - {track}" / confidence {confidence:.2f}'
 
 
 def choose_sync_text(display_text: str, sync_source: str) -> str:
@@ -1875,6 +1869,19 @@ def split_lyric_blocks(lyrics: str, grouping: str, sync_source: str) -> list[Lyr
 
 def split_lyrics(lyrics: str, grouping: str) -> list[str]:
     return [block.text for block in split_lyric_blocks(lyrics, grouping, "All lines")]
+
+
+def _cover_sync_blocks(blocks: list[LyricBlock], language: str, sync_source: str) -> list[LyricBlock]:
+    if sync_source != "All lines" or language not in ("auto", "ja"):
+        return blocks
+    lines_by_block = [block.text.splitlines() for block in blocks]
+    annotated = sum(bool(lines and _SUBTITLE_KANA.search(lines[0])) and any(_SUBTITLE_HANGUL.search(line) for line in lines[1:])
+                    for lines in lines_by_block)
+    if not annotated or annotated * 2 < len(blocks):
+        return blocks
+    return [replace(block, sync_text=" ".join(line for line in lines if not _SUBTITLE_HANGUL.search(line)))
+            if any(_SUBTITLE_KANA.search(line) for line in lines) else block
+            for block, lines in zip(blocks, lines_by_block, strict=True)]
 
 
 def normalize_text(text: str) -> str:
@@ -2782,14 +2789,19 @@ def apply_global_offset(captions: list[CaptionLine], offset_seconds: float, dura
 
 
 def apply_subtitle_preroll(captions: list[CaptionLine], pre_roll: float) -> list[CaptionLine]:
-    """Shift subtitle start slightly earlier without overlapping the preceding line."""
+    """Advance subtitle starts and shorten the previous cue if it would overlap."""
     if pre_roll <= 0.001 or not captions:
         return captions
     adjusted: list[CaptionLine] = []
     for cue in captions:
-        prev_end = adjusted[-1].end if adjusted else 0.0
-        start = max(prev_end, cue.start - pre_roll)
-        adjusted.append(replace(cue, start=start, end=max(start + 0.05, cue.end)))
+        start = max(0.0, cue.start - pre_roll)
+        if adjusted:
+            previous = adjusted[-1]
+            earliest = min(previous.end, previous.start + 0.05, cue.start)
+            start = max(start, earliest)
+            if previous.end > start:
+                adjusted[-1] = replace(previous, end=start)
+        adjusted.append(replace(cue, start=start))
     return adjusted
 
 
@@ -4164,6 +4176,34 @@ def ass_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
 
 
+JAPANESE_SUBTITLE_FONT = "Pretendard JP"
+_SUBTITLE_KANA = re.compile(r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff9d]")
+_SUBTITLE_HANGUL = re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
+_JAPANESE_SUBTITLE_RUN = re.compile(
+    r"([\u3005-\u3007\u3041-\u309f\u30a1-\u30ff\u31f0-\u31ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af]+)"
+)
+
+
+def _subtitle_script_runs(text: str, japanese_context: bool):
+    for line in text.splitlines(keepends=True):
+        if _SUBTITLE_KANA.search(line) or (japanese_context and not _SUBTITLE_HANGUL.search(line)):
+            for index, part in enumerate(_JAPANESE_SUBTITLE_RUN.split(line)):
+                if part:
+                    yield part, bool(index % 2)
+        else:
+            yield line, False
+
+
+def _ass_subtitle_text(text: str, japanese_context: bool, inline_font: str = "") -> str:
+    use_japanese = rf"{{\fn{JAPANESE_SUBTITLE_FONT}}}"
+    restore_font = rf"{{\fn{inline_font}}}"
+    return "".join(
+        use_japanese + ass_escape(part) + restore_font if japanese else ass_escape(part)
+        for part, japanese in _subtitle_script_runs(text, japanese_context)
+    )
+
+
 def subtitle_font_name(font: str | None) -> str:
     return re.sub(r"[,\x00-\x1f]", " ", font or "").strip() or "Malgun Gothic"
 
@@ -4201,12 +4241,6 @@ def subtitle_placement(
     alignment = PRESET_ALIGNMENTS.get(position, 2)
     margin_percent = float(margin_v) * 100 / ASS_HEIGHT
     return alignment, 50.0, {2: 100 - margin_percent, 5: 50.0, 8: margin_percent}[alignment]
-
-
-def caption_export_text(caption: CaptionLine, index: int) -> str:
-    if not caption.review_reason:
-        return caption.text
-    return f"[검토 {caption.lyric_index or index:02}]\n{caption.text}"
 
 
 def _build_overlay_config(
@@ -4346,6 +4380,7 @@ def write_ass(
     shadow_style: str = "Drop shadow",
     shadow_color: str = "#000000",
     overlay_start: float = 0.0,
+    language: str = "auto",
 ) -> None:
     alignment, x, y = subtitle_placement(position, margin_v, x_percent, y_percent, anchor)
     width = round(ASS_HEIGHT * frame_aspect)
@@ -4361,8 +4396,6 @@ def write_ass(
         f"{eff_out},{eff_shad},{alignment},{margin_h},{margin_h},{margin_v},1"
     )
     styles = [f"Style: Default,{font},{font_size},{ass_color(primary_color)}{style_tail}"]
-    if any(caption.review_reason for caption in captions):
-        styles.append(f"Style: Review,{font},{font_size},{ass_color('#FFD865')}{style_tail}")
     ov_inline_tag = ""
     if overlay_config and overlay_config.get("enabled") and any((item.get("text") or "").strip() for item in overlay_config.get("lines", [])):
         ov_primary = overlay_config.get("primary_color") or "#FFFFFF"
@@ -4412,9 +4445,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             fout = round(fout * scale)
         return rf"{{\fad({fin},{fout})}}"
 
+    japanese_context = language == "ja" or any(_SUBTITLE_KANA.search(cue.text) for cue in captions)
     lines = [
-        f"Dialogue: 0,{ass_time(c.start)},{ass_time(c.end)},{'Review' if c.review_reason else 'Default'},"
-        f",0,0,0,,{placement}{blur_tag}{_fade_tag(index, c)}{ass_escape(caption_export_text(c, index + 1))}"
+        f"Dialogue: 0,{ass_time(c.start)},{ass_time(c.end)},Default,"
+        f",0,0,0,,{placement}{blur_tag}{_fade_tag(index, c)}"
+        f"{_ass_subtitle_text(c.text, japanese_context)}"
         for index, c in enumerate(captions)
     ]
     if overlay_config and overlay_config.get("enabled"):
@@ -4450,7 +4485,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     lines.append(
                         f"Dialogue: 1,{ass_time(ov_start)},{ass_time(ov_end)},Overlay,,0,0,0,,"
                         rf"{{\an8\pos({px:.2f},{curr_y:.2f})\fn{fn}\fs{fs}}}{ov_blur_tag}{ov_fade_tag}"
-                        f"{ass_escape(sub_line)}"
+                        f"{_ass_subtitle_text(sub_line, japanese_context, fn)}"
                     )
                     curr_y += fs * 1.12 + ov_gap
     out_path.write_text(header + "\n".join(lines) + "\n", encoding="utf-8-sig")
@@ -4459,8 +4494,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 def write_srt(captions: list[CaptionLine], out_path: Path) -> None:
     chunks = []
     for idx, caption in enumerate(captions, start=1):
-        text = caption_export_text(caption, idx)
-        chunks.append(f"{idx}\n{srt_time(caption.start)} --> {srt_time(caption.end)}\n{text}\n")
+        chunks.append(f"{idx}\n{srt_time(caption.start)} --> {srt_time(caption.end)}\n{caption.text}\n")
     out_path.write_text("\n".join(chunks), encoding="utf-8")
 
 
@@ -4471,12 +4505,12 @@ def filter_escape_path(path: Path) -> str:
     return value
 
 
-SONG_TRIM_BEFORE = 4
-SONG_TRIM_AFTER = 7
-SONG_TRIM_LABEL = f"곡 시작 전 {SONG_TRIM_BEFORE}초 · 종료 후 {SONG_TRIM_AFTER}초 남기기"
+SONG_TRIM_BEFORE = 3
+TITLE_LEAD_IN = 4
+SONG_TRIM_LABEL = f"곡 시작 전 {SONG_TRIM_BEFORE}초 남기기 (앞부분만)"
 
 
-def _quiet_video_edges(video: Path, duration: float) -> tuple[float, float]:
+def _quiet_video_start(video: Path, duration: float) -> float:
     proc = subprocess.run(
         [
             "ffmpeg", "-nostdin", "-hide_banner", "-i", str(video), "-map", "0:a:0",
@@ -4485,50 +4519,88 @@ def _quiet_video_edges(video: Path, duration: float) -> tuple[float, float]:
         capture_output=True, encoding="utf-8", errors="replace",
     )
     if proc.returncode != 0:
-        return 0.0, 0.0
+        return 0.0
     edges = re.findall(r"silence_(start|end):\s*(-?[\d.]+(?:e[+-]?\d+)?)", proc.stderr)
     silence_start = None
-    lead_in = lead_out = 0.0
     for kind, value in edges:
         timestamp = float(value)
         if kind == "start":
             silence_start = timestamp
         elif silence_start is not None:
             if silence_start <= 0.1 and timestamp < duration - 0.5:
-                lead_in = timestamp
-            if silence_start > 0.1 and abs(timestamp - duration) <= 0.5:
-                lead_out = duration - silence_start
-            silence_start = None
-    return lead_in, lead_out
+                return timestamp
+            return 0.0
+    return 0.0
 
 
-def _performance_edge_lengths(video: Path, job: Path, duration: float) -> tuple[float, float]:
+def _performance_song_start(video: Path, job: Path, duration: float) -> float:
     diagnostics = job / "dtw" / "alignment_candidates.json"
-    lead_in = lead_out = 0.0
+    lead_in = 0.0
     if diagnostics.is_file():
         info = json.loads(diagnostics.read_text(encoding="utf-8"))
         lead_in = float(info.get("performance_song_start_seconds", info.get("performance_lead_in_seconds")) or 0.0)
-        lead_out = float(info.get("performance_lead_out_seconds") or 0.0)
-    quiet_in, quiet_out = _quiet_video_edges(video, duration)
-    # A short vocal or instrument pickup can precede the corresponding reference section.
-    if not lead_in or 0 < quiet_in <= lead_in <= quiet_in + SONG_TRIM_BEFORE:
-        lead_in = quiet_in
-    return lead_in, lead_out or quiet_out
+    quiet_in = _quiet_video_start(video, duration)
+    if lead_in:
+        # A short vocal or instrument pickup can precede the corresponding reference section.
+        return quiet_in if 0 < quiet_in <= lead_in <= quiet_in + TITLE_LEAD_IN else lead_in
+    mix = job / "audio.wav"
+    accompaniment = next(job.glob("performance_vocals/**/no_vocals.wav"), None)
+    if mix.is_file():
+        onset = _sustained_music_entry(accompaniment or mix, mix if accompaniment else None)
+        if 0 < quiet_in <= onset <= quiet_in + TITLE_LEAD_IN:
+            return quiet_in
+        return onset or quiet_in
+    return quiet_in
 
 
-def _song_trim_bounds(
-    video: Path, job: Path, duration: float, captions: list[CaptionLine],
-    *, edges: tuple[float, float] | None = None,
-) -> tuple[float, float]:
-    lead_in, lead_out = edges if edges is not None else _performance_edge_lengths(video, job, duration)
-    start = max(0.0, lead_in - SONG_TRIM_BEFORE)
-    end = min(duration, duration - lead_out + SONG_TRIM_AFTER)
-    if captions:
-        start = min(start, min(caption.start for caption in captions))
-        end = max(end, min(duration, max(caption.end for caption in captions)))
-    if end - start < 1.0:
-        return 0.0, duration
-    return start, end
+def _wav_frame_levels(path: Path) -> np.ndarray:
+    from scipy.io import wavfile
+
+    rate, samples = wavfile.read(path, mmap=True)
+    hop = max(1, rate // 10)
+    frames = len(samples) // hop
+    if not frames:
+        return np.empty(0)
+    # Downsample inside each energy frame to keep the temporary array small on long stereo videos.
+    part = samples[:frames * hop].reshape(frames, hop, -1)[:, ::max(1, hop // 200), :].astype(np.float32)
+    return 10 * np.log10(np.mean(part * part, axis=(1, 2)) + 1e-12)
+
+
+def _sustained_music_entry(audio: Path, mix: Path | None = None) -> float:
+    """Find a persistent level change after a substantially quieter lead-in."""
+    levels = _wav_frame_levels(audio)
+    if len(levels) < 220:
+        return 0.0
+    typical = float(np.percentile(levels, 75))
+    strong = levels >= typical - 7
+    strength = np.r_[0, np.cumsum(strong, dtype=int)]
+    distance = 120
+    for index in range(50, len(levels) - distance, 5):
+        if (strength[index + distance] - strength[index] < distance * 0.72
+                or strength[index] > index * 0.18):
+            continue
+        before = levels[max(0, index - 80):index]
+        after = levels[index:index + distance]
+        floor, music = float(np.median(before)), float(np.median(after))
+        if music - floor < (9 if mix else 12) or music < typical - 4:
+            continue
+        # Locate the first locally sustained onset instead of the beginning of the broad test window.
+        active = levels[max(0, index - 25):index + 65] >= max(floor + 5, music - 10)
+        starts = np.flatnonzero(np.convolve(active.astype(int), np.ones(8, dtype=int), mode="valid") >= 6)
+        if not starts.size:
+            continue
+        onset = max(0, index - 25) + int(starts[0])
+        if mix:
+            mix_levels = _wav_frame_levels(mix)
+            a, b = max(0, onset - 40), min(len(mix_levels), onset + 8)
+            if b - a > 8 and a >= 25:
+                floor = float(np.median(mix_levels[max(0, a - 50):a]))
+                pickup = mix_levels[a:b] >= max(floor + 10, float(np.median(mix_levels[onset:b])) - 12)
+                pickup_starts = np.flatnonzero(np.convolve(pickup.astype(int), np.ones(6, dtype=int), mode="valid") >= 5)
+                if pickup_starts.size:
+                    onset = min(onset, a + int(pickup_starts[0]))
+        return onset / 10
+    return 0.0
 
 
 def _trim_video(video: Path, output: Path, start: float, end: float) -> None:
@@ -4539,8 +4611,12 @@ def _trim_video(video: Path, output: Path, start: float, end: float) -> None:
     ])
 
 
+def _subtitle_filter(ass_path: Path) -> str:
+    return f"subtitles='{filter_escape_path(ass_path)}'"
+
+
 def burn_subtitles(video: Path, ass_path: Path, output_path: Path) -> str:
-    subtitle_filter = f"subtitles='{filter_escape_path(ass_path)}'"
+    subtitle_filter = _subtitle_filter(ass_path)
     gpu_encoders = [
         ("h264_nvenc", subtitle_filter,
          ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "20", "-b:v", "0"]),
@@ -5954,6 +6030,7 @@ def _export_cover_context(baseline, checked, reports, *, vocal_regions=()):
 
 def align_cover_from_untimed_lyrics(
     blocks: list[LyricBlock], audio: Path, job: Path, duration: float, model_size: str, language: str,
+    *, fill_unplaced: bool = False,
 ) -> tuple[list[CaptionLine], str]:
     captions, diagnostics, device = _estimate_untimed_alignment(blocks, audio, job, duration, model_size, language)
     if any(item["issues"] for item in diagnostics):
@@ -5962,12 +6039,19 @@ def align_cover_from_untimed_lyrics(
             retry, retry_reports, device = _estimate_untimed_alignment(
                 blocks, audio, job, duration, model_size, language, draft=True,
             )
-        except (gr.Error, OSError, RuntimeError, ValueError):
+        except (gr.Error, OSError, RuntimeError, ValueError, TimeoutError):
             retry, retry_reports = [], []
             retry_note = " · 추가 보컬 확인 실패"
         usable, unplaced = _merge_direct_cover_trials(blocks, captions, diagnostics, retry, retry_reports)
-        if not usable:
+        if not usable and not fill_unplaced:
             raise gr.Error("공연 보컬에서 가사 시각을 확인하지 못했습니다. 원곡 음원이나 시간 가사(LRC)를 지정하세요.")
+        if unplaced and fill_unplaced:
+            estimates = _direct_cover_estimates(blocks, captions, diagnostics, retry, retry_reports, duration)
+            regions = _cover_estimate_regions(audio, job, duration, estimates, usable)
+            filled = _fill_unplaced_cover_captions(estimates, usable, duration, vocal_regions=regions)
+            filled, recovered = _recheck_estimated_cover_gaps(filled, audio, job, duration, model_size, language, regions)
+            return filled, (f"공연 보컬 확인 {len(usable) + recovered}/{len(blocks)}줄 · 예상 시각 {len(unplaced) - recovered}줄 "
+                            f"({model_size}, {device.upper()}){retry_note}")
         if unplaced:
             (job / "unplaced_reference_lyrics.json").write_text(
                 json.dumps(unplaced, ensure_ascii=False), encoding="utf-8",
@@ -5985,6 +6069,43 @@ def align_cover_from_untimed_lyrics(
     ]
     validate_caption_sequence(captions, len(blocks))
     return captions, f"가사 원문 정렬 {len(captions)}/{len(blocks)}줄 · 두 번 검증 ({model_size}, {device.upper()})"
+
+
+def _direct_cover_estimates(blocks, first, first_reports, retry, retry_reports, duration):
+    estimates = []
+    for index, block in enumerate(blocks):
+        options = [(cues[index], reports[index]) for cues, reports in ((first, first_reports), (retry, retry_reports))
+                   if index < len(cues) and index < len(reports)]
+        valid = [cue for cue, report in options if 0 <= cue.start < cue.end <= duration
+                 and not set(report["issues"]) & {"invalid timing", "text mismatch", "overlong line", "gap inside line"}]
+        hint = max(valid, key=lambda cue: cue.score, default=CaptionLine(0, 0, block.text))
+        estimates.append(CaptionLine(hint.start, hint.end, block.text, score=hint.score, sync_text=block.sync_text,
+                                     lyric_index=index + 1, timing_source="live-estimate" if valid else ""))
+    return estimates
+
+
+def _cover_estimate_regions(audio, job, duration, estimates, anchors):
+    regions = _separated_vocal_regions(audio)
+    if regions or anchors:
+        return regions
+    try:
+        return detect_vocal_activity(audio, job / "cover_activity", duration)
+    except (RuntimeError, OSError, wave.Error):
+        return [(cue.start, cue.end) for cue in estimates if cue.timing_source == "live-estimate"]
+
+
+def _align_cover_without_reference(blocks, audio, job, duration, model_size, language, fill_unplaced):
+    try:
+        if fill_unplaced:
+            return align_cover_from_untimed_lyrics(blocks, audio, job, duration, model_size, language, fill_unplaced=True)
+        return align_cover_from_untimed_lyrics(blocks, audio, job, duration, model_size, language)
+    except (gr.Error, RuntimeError, OSError, ValueError, TimeoutError) as exc:
+        if not fill_unplaced:
+            raise
+        estimates = _direct_cover_estimates(blocks, [], [], [], [], duration)
+        regions = _cover_estimate_regions(audio, job, duration, estimates, [])
+        captions = _fill_unplaced_cover_captions(estimates, [], duration, vocal_regions=regions)
+        return captions, f"보컬 정렬 실패로 가사 {len(captions)}줄 예상 배치 ({exc})"
 
 
 def _merge_direct_cover_trials(blocks, first, first_reports, retry, retry_reports):
@@ -6100,7 +6221,7 @@ def _write_reference_review_csv(path: Path, captions: list[CaptionLine], unplace
         writer = csv.writer(output)
         writer.writerow(["번호", "공연 시작", "공연 종료", "가사", "검토 사유"])
         for row in entries:
-            reason = row["review_reason"]
+            reason = row.get("review_reason", "")
             if row.get("timing_source") == "context-agreement" and not reason:
                 reason = "개별 단어 근거가 낮아 앞뒤 가사의 시각 일치로 배치"
             if row.get("timing_source") == "music-consensus" and not reason:
@@ -6146,7 +6267,33 @@ def _fill_unplaced_cover_captions(
     idx_by_lyric = {cue.lyric_index: i for i, cue in enumerate(baseline)}
     placed_by_idx = {idx_by_lyric[cue.lyric_index]: cue for cue in captions if cue.lyric_index in idx_by_lyric}
     if not placed_by_idx:
-        return captions
+        regions = [(max(0.0, a), min(duration, b)) for a, b in sorted(vocal_regions) if min(duration, b) > max(0.0, a)]
+        timed = all(cue.timing_source and cue.timing_source != "live-estimate" and cue.end > cue.start for cue in baseline)
+        if not timed:
+            regions = regions or [(0.0, duration)]
+            count = len(baseline)
+            baseline = [replace(cue, start=active_time_at(regions, index / count),
+                                end=min(active_time_at(regions, (index + 1) / count),
+                                        active_time_at(regions, index / count) + 5.5))
+                        for index, cue in enumerate(baseline)]
+        estimated = [replace(cue, timing_source="interpolated", review_reason="공연 시각을 확정하지 못해 예상 위치에 배치")
+                     for cue in baseline]
+        return _bound_cover_estimates(estimated, duration)
+
+    anchors = sorted(placed_by_idx.items())
+    for (left, before), (right, after) in zip([(-1, None), *anchors], [*anchors, (len(baseline), None)]):
+        cursor = before.end if before else 0.0
+        stop = after.start if after else duration
+        previous = left
+        for i in range(left + 1, right):
+            cue = baseline[i]
+            if cue.timing_source != "live-estimate" or not cursor + 0.06 * (i - previous - 1) <= cue.start < cue.end <= stop - 0.06 * (right - i - 1):
+                continue
+            if vocal_regions and not any(a < cue.end and b > cue.start for a, b in vocal_regions):
+                continue
+            placed_by_idx[i] = replace(cue, timing_source="interpolated", review_reason="보컬 후보 시각을 사용한 예상 배치")
+            cursor = cue.end
+            previous = i
 
     def weight(cue: CaptionLine) -> float:
         return float(max(2, len(normalize_for_lyric_match(cue.sync_text or cue.text))))
@@ -6170,7 +6317,7 @@ def _fill_unplaced_cover_captions(
             win_end = placed_by_idx[right_i].start
             if win_end - win_start < 0.08 * count:
                 win_start = max(placed_by_idx[left_i].start + 0.15, win_end - 0.12 * count)
-            all_timed = all(baseline[k].timing_source for k in (left_i, *range(start_i, end_i + 1), right_i))
+            all_timed = all(baseline[k].timing_source not in ("", "live-estimate") for k in (left_i, *range(start_i, end_i + 1), right_i))
             if all_timed and baseline[right_i].start > baseline[left_i].end + 0.15:
                 src_lo = baseline[left_i].end
                 src_span = baseline[right_i].start - src_lo
@@ -6215,7 +6362,7 @@ def _fill_unplaced_cover_captions(
                     cursor = placed_by_idx[k].end
         elif right_i is not None:
             win_end = placed_by_idx[right_i].start
-            all_timed = all(baseline[k].timing_source for k in (*range(start_i, end_i + 1), right_i))
+            all_timed = all(baseline[k].timing_source not in ("", "live-estimate") for k in (*range(start_i, end_i + 1), right_i))
             if all_timed:
                 shift = win_end - baseline[right_i].start
                 cursor = 0.0
@@ -6236,7 +6383,7 @@ def _fill_unplaced_cover_captions(
                     cursor = placed_by_idx[k].end
         elif left_i is not None:
             win_start = placed_by_idx[left_i].end
-            all_timed = all(baseline[k].timing_source for k in (left_i, *range(start_i, end_i + 1)))
+            all_timed = all(baseline[k].timing_source not in ("", "live-estimate") for k in (left_i, *range(start_i, end_i + 1)))
             if all_timed and win_start < duration - 0.15 * count:
                 shift = win_start - baseline[left_i].end
                 cursor = win_start
@@ -6271,10 +6418,95 @@ def _fill_unplaced_cover_captions(
         end = min(cue.end, nxt.start)
         if nxt.lyric_index == cue.lyric_index + 1 and 1e-6 < nxt.start - end <= 0.95 and nxt.start - cue.start <= 8.5:
             end = nxt.start
-        result[idx] = replace(cue, end=min(duration, max(cue.start + 0.05, end)))
-    result[-1] = replace(result[-1], end=min(duration, max(result[-1].start + 0.05, result[-1].end)))
-    validate_caption_sequence(result, len(result))
-    return result
+        result[idx] = replace(cue, end=end)
+    return _bound_cover_estimates(result, duration)
+
+
+def _bound_cover_estimates(cues: list[CaptionLine], duration: float) -> list[CaptionLine]:
+    step = min(0.05, duration / (2 * len(cues)))
+    starts = []
+    for index, cue in enumerate(cues):
+        earliest = starts[-1] + step if starts else 0.0
+        latest = duration - step * (len(cues) - index)
+        starts.append(max(earliest, min(cue.start, latest)))
+    stops = [*starts[1:], duration]
+    bounded = [replace(cue, start=start, end=min(stop, max(start + step, cue.end)))
+               for cue, start, stop in zip(cues, starts, stops, strict=True)]
+    validate_caption_sequence(bounded, len(cues))
+    return bounded
+
+
+def _refine_estimated_cover_gaps(cues, duration, vocal_regions, compare):
+    """Recheck consecutive guesses against the local performance before extrapolating."""
+    refined = list(cues)
+    runs = []
+    first = None
+    for index, cue in enumerate([*cues, None]):
+        if cue is not None and cue.timing_source == "interpolated" and not cue.review_reason:
+            if first is None:
+                first = index
+        elif first is not None:
+            if index - first >= 3 and (first > 0 or index < len(cues)):
+                runs.append((first, index))
+            first = None
+    recovered = 0
+    for first, stop in sorted(runs, key=lambda pair: pair[1] - pair[0], reverse=True)[:3]:
+        lo = refined[first - 1].end if first else 0.0
+        hi = refined[stop].start if stop < len(refined) else duration
+        if hi - lo < max(7.0, 0.75 * (stop - first)):
+            continue
+        inner_lo, inner_hi, narrowed = _trim_vocal_gap_bounds(vocal_regions, lo, hi, stop - first)
+        wide = (lo, hi)
+        if not narrowed:
+            wide = (max(0.0, lo - 1.5), min(duration, hi + 1.5))
+        checked, reports = compare(first, stop, (wide, (inner_lo, inner_hi)))
+        accepted = {}
+        cursor = lo
+        for index, (cue, report) in enumerate(zip(checked, reports), first):
+            if report["issues"] or not cursor <= cue.start < cue.end <= hi:
+                continue
+            accepted[index] = replace(refined[index], start=cue.start, end=cue.end, score=cue.score,
+                                      timing_source="context-vocal", review_reason="")
+            cursor = cue.end
+        if len(accepted) < 2:
+            continue
+        indices = sorted(accepted)
+        pace = float(np.median([(accepted[b].start - accepted[a].start) / (b - a) for a, b in zip(indices, indices[1:])]))
+        if not 0.4 <= pace <= 9.0:
+            continue
+        anchors = [first - 1, *indices, stop]
+        for before, after in zip(anchors, anchors[1:]):
+            count = after - before - 1
+            if not count:
+                continue
+            left = accepted[before].end if before in accepted else lo
+            right = accepted[after].start if after in accepted else hi
+            span = min(right - left, pace * count)
+            origin = right - span if before < first else left
+            for offset, index in enumerate(range(before + 1, after)):
+                start = origin + span * offset / count
+                end = min(origin + span * (offset + 1) / count, start + max(0.4, pace * 0.85))
+                refined[index] = replace(refined[index], start=start, end=end,
+                                         review_reason="재확인한 주변 가사의 간격으로 예상 배치")
+        for index, cue in accepted.items():
+            refined[index] = cue
+        recovered += len(accepted)
+    return (_bound_cover_estimates(refined, duration) if recovered else refined), recovered
+
+
+def _recheck_estimated_cover_gaps(captions, audio, job, duration, model_size, language, vocal_regions):
+    def compare(first, stop, windows):
+        blocks = [LyricBlock(cue.text, cue.sync_text or cue.text) for cue in captions[first:stop]]
+        gap_job = job / "cover_gap_recheck" / f"{first + 1}-{stop}"
+        gap_job.mkdir(parents=True, exist_ok=True)
+        try:
+            checked, reports, _ = _estimate_untimed_alignment(blocks, audio, gap_job, duration, model_size, language,
+                                                               opening_windows=windows)
+            return checked, reports
+        except (gr.Error, RuntimeError, OSError, ValueError):
+            return [], []
+
+    return _refine_estimated_cover_gaps(captions, duration, vocal_regions, compare)
 
 
 def make_cover_captions(
@@ -6316,6 +6548,9 @@ def make_cover_captions(
         notes.append(note)
 
     baseline = parse_cover_lrc(lyrics, sync_source)
+    if baseline:
+        blocks = _cover_sync_blocks([LyricBlock(cue.text, cue.sync_text) for cue in baseline], language, sync_source)
+        baseline = [replace(cue, sync_text=block.sync_text) for cue, block in zip(baseline, blocks, strict=True)]
     auto_fetched_plain = False
     if catalog:
         if not use_lrclib:
@@ -6385,6 +6620,7 @@ def make_cover_captions(
         blocks = split_lyric_blocks(cleaned, effective_grouping, effective_sync_source)
         if not blocks:
             raise gr.Error("정렬할 가사 블록이 없습니다.")
+        blocks = _cover_sync_blocks(blocks, language, effective_sync_source)
         if removed:
             notes.append("중복 가사 1회 제거")
         lrc = ""
@@ -6407,16 +6643,23 @@ def make_cover_captions(
                     notes.append(f"원곡 보컬 분리 {device}")
                 except (RuntimeError, OSError):
                     notes.append("원곡 보컬을 분리하지 못해 원곡 믹스로 분석")
-            candidates, diagnostics, device = _estimate_untimed_alignment(
-                blocks, reference_vocals, job, reference_duration, model_size, language, draft=True,
-            )
-            original_draft, _ = _reference_draft_candidates(candidates, diagnostics, allow_partial=True)
+            try:
+                candidates, diagnostics, device = _estimate_untimed_alignment(
+                    blocks, reference_vocals, job, reference_duration, model_size, language, draft=True,
+                )
+                original_draft, _ = _reference_draft_candidates(candidates, diagnostics, allow_partial=True)
+            except (gr.Error, OSError, RuntimeError, ValueError, TimeoutError) as exc:
+                if not fill_unplaced:
+                    raise
+                vocal_audio = _cover_vocal_audio(video, job, separate_first, notes)
+                captions, note = _align_cover_without_reference(blocks, vocal_audio, job, duration, model_size, language, True)
+                return captions, " / ".join([note, *notes, f"원곡 초안 정렬 실패: {exc}"])
             draft_blocks = blocks
             baseline = original_draft
             notes.append(f"원곡 LRC 초안 {len(baseline)}/{len(blocks)}줄 ({model_size}, {device.upper()})")
         elif not baseline:
             vocal_audio = _cover_vocal_audio(video, job, separate_first, notes)
-            captions, note = align_cover_from_untimed_lyrics(blocks, vocal_audio, job, duration, model_size, language)
+            captions, note = _align_cover_without_reference(blocks, vocal_audio, job, duration, model_size, language, fill_unplaced)
             return captions, " / ".join([note, *notes])
 
     validate_caption_sequence(baseline, len(baseline))
@@ -6449,8 +6692,8 @@ def make_cover_captions(
             if original_draft is not None or catalog:
                 vocal_audio = _cover_vocal_audio(video, job, separate_first, notes)
                 fallback_blocks = draft_blocks or [LyricBlock(c.text, c.sync_text) for c in baseline]
-                captions, note = align_cover_from_untimed_lyrics(
-                    fallback_blocks, vocal_audio, job, duration, model_size, language,
+                captions, note = _align_cover_without_reference(
+                    fallback_blocks, vocal_audio, job, duration, model_size, language, fill_unplaced and not overrides,
                 )
                 return captions, " / ".join([f"원곡 길이 차이로 공연 보컬 직접 정렬 ({exc})", note, *notes])
             reference_mapping_failed = True
@@ -6555,12 +6798,16 @@ def make_cover_captions(
                     vocal_regions=vocal_regions, require_live_vocals=True,
                 )
         captions, unplaced, joined = _export_cover_context(baseline, checked, report, vocal_regions=vocal_regions)
-        if not captions:
+        if not captions and not (fill_unplaced and not overrides):
             raise gr.Error("공연 보컬에서 연속 가사 시각을 확인하지 못해 원곡 시각을 영상에 넣지 않았습니다.")
         if fill_unplaced and unplaced and not overrides:
             captions = _fill_unplaced_cover_captions(baseline, captions, duration, vocal_regions=vocal_regions)
+            captions, rechecked = _recheck_estimated_cover_gaps(captions, vocal_audio, job, duration, model_size,
+                                                               detected_language, vocal_regions)
             unplaced = []
             notes.append("미배치 가사를 앞뒤 구간에 맞춰 전체 보간")
+            if rechecked:
+                notes.append(f"예상 구간 보컬 재확인 {rechecked}줄")
         if original_draft is None and (chorus_windows := _chorus_wordless_windows(captions, duration)):
             try:
                 spoken = _scan_wordless_performance(vocal_audio, job / "audio.wav", model_size,
@@ -6623,8 +6870,8 @@ def make_cover_captions(
     )
     if not any(cue.timing_source == "vocal" for cue in captions):
         try:
-            checked, note = align_cover_from_untimed_lyrics(
-                alignment_blocks, vocal_audio, job, duration, model_size, detected_language,
+            checked, note = _align_cover_without_reference(
+                alignment_blocks, vocal_audio, job, duration, model_size, detected_language, fill_unplaced and not overrides,
             )
         except (gr.Error, RuntimeError, OSError, ValueError) as exc:
             raise gr.Error("공연 보컬의 가사 시각을 확인하지 못했습니다. 영상과 맞는 원곡 버전을 확인하세요.") from exc
@@ -6649,12 +6896,15 @@ def make_cover_captions(
     unverified = [cue for cue in captions if cue.timing_source == "reference"]
     if unverified:
         captions = [cue for cue in captions if cue.timing_source != "reference"]
-        review = [
-            {"lyric_index": cue.lyric_index, "text": cue.text, "start": None, "end": None,
-             "review_reason": "원곡 시각을 공연에서 확인하지 못함"}
-            for cue in unverified
-        ]
-        (job / "unplaced_reference_lyrics.json").write_text(json.dumps(review, ensure_ascii=False), encoding="utf-8")
+        if fill_unplaced and not overrides:
+            captions = _fill_unplaced_cover_captions(baseline, captions, duration, vocal_regions=_separated_vocal_regions(vocal_audio))
+        else:
+            review = [
+                {"lyric_index": cue.lyric_index, "text": cue.text, "start": None, "end": None,
+                 "review_reason": "원곡 시각을 공연에서 확인하지 못함"}
+                for cue in unverified
+            ]
+            (job / "unplaced_reference_lyrics.json").write_text(json.dumps(review, ensure_ascii=False), encoding="utf-8")
     validate_caption_sequence(captions, len(captions))
     direct = sum(caption.timing_source in ("vocal", "opening-vocal") for caption in captions)
     interpolated = sum(caption.timing_source == "interpolated" for caption in captions)
@@ -7003,6 +7253,7 @@ def _create_subtitles_impl(
                     "song_title": song_title,
                     "duration": duration,
                     "alignment_mode": alignment_mode,
+                    "language": language,
                     "sync_source": sync_source,
                     "global_offset": global_offset,
                     "duplicate_full_lyrics_removed": duplicate_removed,
@@ -7019,39 +7270,40 @@ def _create_subtitles_impl(
         )
 
     review_captions = alignment_mode == COVER_MODE or lrc_lines is not None
-    if review_captions:
-        captions = apply_subtitle_preroll(captions, float(pre_roll))
+    captions = apply_subtitle_preroll(captions, float(pre_roll))
 
     render_video = video
     trim_note = ""
     trim_info = None
-    edges = (0.0, 0.0)
+    song_start = 0.0
     if trim_song or overlay_config is not None:
         try:
-            edges = _performance_edge_lengths(video, job, duration)
+            song_start = _performance_song_start(video, job, duration)
         except (OSError, RuntimeError, ValueError):
             pass
     if trim_song:
         trim_note = "곡 앞뒤 자르기 생략"
         trimmed_video = job / f"{base}_trimmed.mp4"
         try:
-            start, end = _song_trim_bounds(video, job, duration, captions, edges=edges)
-            needs_trim = start >= 0.04 or duration - end >= 0.04
+            first_caption = min((caption.start for caption in captions), default=duration)
+            start = min(max(0.0, song_start - SONG_TRIM_BEFORE), first_caption)
+            needs_trim = start >= 0.04 and duration - start >= 1.0
             if needs_trim:
-                _trim_video(video, trimmed_video, start, end)
+                _trim_video(video, trimmed_video, start, duration)
         except (OSError, RuntimeError, ValueError):
             trim_note += " (자르기 오류로 원본 길이 사용)"
         else:
             if needs_trim:
                 render_video = trimmed_video
                 trim_info = {
-                    "start": start, "end": end, "source_duration": duration,
+                    "start": start, "end": duration, "source_duration": duration,
                     "filename": render_video.name,
                 }
-                trim_note = f"곡 앞 {start:.1f}초, 뒤 {duration - end:.1f}초 제거"
-                duration = end - start
+                trim_note = f"곡 앞 {start:.1f}초 제거"
+                duration -= start
+                song_start -= start
                 captions = [
-                    replace(caption, start=caption.start - start, end=min(caption.end, end) - start)
+                    replace(caption, start=caption.start - start, end=caption.end - start)
                     for caption in captions
                 ]
 
@@ -7069,6 +7321,7 @@ def _create_subtitles_impl(
                     "song_title": song_title,
                     "duration": duration,
                     "alignment_mode": alignment_mode,
+                    "language": language,
                     "lrc_status": status,
                     "captions": [caption.__dict__ for caption in captions],
                     "unplaced_review": unplaced_review,
@@ -7079,23 +7332,8 @@ def _create_subtitles_impl(
             encoding="utf-8",
         )
 
-    song_start = max(0.0, edges[0] - (trim_info["start"] if trim_info else 0.0))
-    title_start = max(0.0, song_start - SONG_TRIM_BEFORE)
-    if trim_song or overlay_config is not None:
-        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-        metadata["title_start"] = title_start
-        metadata["song_start"] = song_start
-        if trim_song:
-            metadata.update(
-                duration=duration, captions=[caption.__dict__ for caption in captions],
-                song_trim=trim_info, song_trim_note=trim_note,
-            )
-            status += f" / {trim_note}"
-        meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    write_ass(
-        captions,
-        ass_path,
+    title_start = max(0.0, song_start - TITLE_LEAD_IN)
+    ass_style = dict(
         title=f"{artist} - {song_title}".strip(" -"),
         font=(font or "").strip() or "Malgun Gothic",
         font_size=int(font_size),
@@ -7117,7 +7355,16 @@ def _create_subtitles_impl(
         shadow_style=shadow_style,
         shadow_color=shadow_color,
         overlay_start=title_start,
+        language=language,
     )
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    metadata.update(title_start=title_start, song_start=song_start, ass_style=ass_style, duration=duration,
+                    captions=[caption.__dict__ for caption in captions])
+    if trim_song:
+        metadata.update(song_trim=trim_info, song_trim_note=trim_note)
+        status += f" / {trim_note}"
+    meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_ass(captions, ass_path, **ass_style)
     write_srt(captions, srt_path)
 
     video_output = str(render_video) if trim_info is not None else None
@@ -7234,41 +7481,8 @@ STUDIO_CSS = """
 .studio-review-head fieldset { flex: 0 0 auto; }
 #studio-timeline table { table-layout: fixed; font-size: 13px; }
 #studio-timeline td { white-space: pre-wrap; overflow-wrap: anywhere; padding: 5px 8px !important; }
-#studio-style-stage-box {
-  position: relative; width: min(100%, 560px); margin: 0 auto 8px;
-  border-radius: 8px; overflow: hidden; background: #20292b;
-  padding: 0 !important; gap: 0 !important;
-}
-#studio-style-frame { position: absolute !important; inset: 0; border: 0 !important; background: transparent !important; }
-#studio-style-frame img { width: 100%; height: 100%; object-fit: contain; }
 #studio-style-preview {
-  position: relative; z-index: 1; pointer-events: none;
-  padding: 0 !important; background: transparent !important; border: 0 !important;
-}
-#studio-style-preview .html-container { padding: 0 !important; }
-#studio-style-stage-box:has(#studio-style-frame img) .subtitle-style-stage {
-  background: transparent; margin: 0 auto;
-}
-.subtitle-style-stage {
-  aspect-ratio: var(--aspect); width: min(100%, calc(320px * var(--aspect)));
-  container-type: inline-size; position: relative;
-  background: #20292b; border-radius: 8px; overflow: hidden; margin: 0 auto 8px;
-}
-.subtitle-style-stage span.subtitle-lyric-line {
-  position: absolute; left: var(--x); top: var(--y); width: max-content; max-width: 90%;
-  overflow-wrap: anywhere; transform: translate(var(--shift-x), var(--shift-y)); line-height: 1.2;
-}
-.subtitle-overlay-block {
-  position: absolute; width: max-content; max-width: 92%;
-  transform: translate(-50%, 0); display: flex; flex-direction: column; align-items: center;
-  text-align: center; pointer-events: none;
-}
-.subtitle-overlay-line { line-height: 1.12; white-space: pre-wrap; }
-.subtitle-style-stage[data-custom="true"]::before {
-  content: ""; position: absolute; inset: 0; opacity: 0.45; pointer-events: none;
-  background:
-    linear-gradient(#829997, #829997) var(--x) 0 / 1px 100% no-repeat,
-    linear-gradient(#829997, #829997) 0 var(--y) / 100% 1px no-repeat;
+  border-radius: 8px; overflow: hidden; background: var(--studio-video);
 }
 @media (max-width: 900px) {
   .gradio-container { padding: 10px 12px 16px !important; }
@@ -7299,7 +7513,9 @@ def studio_launch_options() -> dict:
         button_primary_background_fill_hover_dark="#af392e",
         button_primary_text_color_dark="#ffffff",
     )
-    return {"css": STUDIO_CSS, "theme": theme}
+    revision = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    css = f"{STUDIO_CSS}\n/* band-lyric-sync-revision:{revision} */"
+    return {"css": css, "theme": theme}
 
 
 def reapply_subtitle_style(
@@ -7357,9 +7573,7 @@ def reapply_subtitle_style(
     duration = float(last_job.get("duration") or 0.0)
     frame_aspect = float(last_job.get("frame_aspect") or DEFAULT_FRAME_ASPECT)
     overlay_cfg = _build_overlay_config(*overlay_args) if len(overlay_args) in (20, 22) else None
-    write_ass(
-        cues,
-        ass_path,
+    ass_style = dict(
         title=f"{artist} - {song_title}".strip(" -"),
         font=(font or "").strip() or "Malgun Gothic",
         font_size=int(font_size),
@@ -7381,9 +7595,19 @@ def reapply_subtitle_style(
         shadow_style=shadow_style,
         shadow_color=shadow_color or "#000000",
         overlay_start=float(last_job.get("title_start") or 0.0),
+        language=last_job.get("language") or "auto",
     )
+    write_ass(cues, ass_path, **ass_style)
+    metadata_path = ass_path.with_name("alignment.json")
+    if metadata_path.is_file():
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata["ass_style"] = ass_style
+        _atomic_json(metadata_path, metadata)
     if burn_mp4 and video_path.is_file():
         encoder_note = burn_subtitles(video_path, ass_path, mp4_path)
+        if metadata_path.is_file():
+            metadata["mp4_timing_current"] = True
+            _atomic_json(metadata_path, metadata)
         msg = f"스타일 재적용 완료 ({encoder_note}) · MP4/ASS 업데이트됨"
         return (
             gr.update(value=str(ass_path), interactive=True),
@@ -7402,142 +7626,74 @@ def reapply_subtitle_style(
     )
 
 
-def _preview_shadow_css(
-    shadow_style: str,
+def subtitle_style_preview(
+    video_file: object,
+    lyrics: str,
+    lyric_grouping: str,
+    sync_source: str,
+    font: str,
+    size: int,
+    position: str,
+    margin: int,
+    primary: str,
+    border: str,
     outline: float,
     shadow: float,
+    x_percent: float,
+    y_percent: float,
+    anchor: str,
     shadow_blur: float,
-    border: str,
+    shadow_style: str,
     shadow_color: str,
-    units: float,
-) -> str:
-    r, g, b = _hex_rgb(shadow_color)
-    blur_val = max(0.0, float(shadow_blur))
-    blur = blur_val * units
-    shad_val = max(0.0, float(shadow))
-    shad = shad_val * units
-    style_key = shadow_style or "Drop shadow"
-    stroke = f"-webkit-text-stroke:{float(outline) * units * 2}cqw {border};paint-order:stroke fill;"
+    artist: str,
+    song_title: str,
+    language: str,
+    *overlay_args,
+):
+    from PIL import Image
 
-    if style_key == "Backdrop box":
-        pad_y = max(0.4, float(outline) * 0.6) * units
-        pad_x = max(1.0, float(outline) * 1.4) * units
-        return (
-            f"background:rgba({r},{g},{b},0.62);padding:{pad_y:.4f}cqw {pad_x:.4f}cqw;"
-            f"border-radius:0.55cqw;text-shadow:none;"
-        )
-    if style_key == "Soft halo":
-        halo = max(4.0 * units, blur * 1.2, shad * 0.8)
-        shadows = [
-            f"0 0 {halo * 0.7:.4f}cqw rgba({r},{g},{b},0.9)",
-            f"0 0 {halo * 1.4:.4f}cqw rgba({r},{g},{b},0.65)",
-            f"0 0 {halo * 2.2:.4f}cqw rgba({r},{g},{b},0.35)",
-        ]
-        return f"{stroke}text-shadow:{', '.join(shadows)};"
-    if style_key == "Hard 3D":
-        depth = max(2, round(shad_val))
-        shadows = [f"{i * units:.4f}cqw {i * units:.4f}cqw 0 rgba({r},{g},{b},0.95)" for i in range(1, min(depth, 10) + 1)]
-        return f"{stroke}text-shadow:{', '.join(shadows)};"
-    if style_key == "Neon glow":
-        glow = max(6.0 * units, blur * 1.5, shad * 1.2)
-        shadows = [
-            f"0 0 {glow * 0.6:.4f}cqw rgba({r},{g},{b},0.95)",
-            f"0 0 {glow * 1.4:.4f}cqw rgba({r},{g},{b},0.78)",
-            f"0 0 {glow * 2.5:.4f}cqw rgba({r},{g},{b},0.48)",
-        ]
-        return f"{stroke}text-shadow:{', '.join(shadows)};"
-    if style_key == "Long diagonal":
-        steps = max(3, min(14, round(max(2.0, shad_val) * 1.3)))
-        shadows = [
-            f"{i * units * 1.15:.4f}cqw {i * units * 0.9:.4f}cqw {blur * 0.25:.4f}cqw rgba({r},{g},{b},0.72)"
-            for i in range(1, steps + 1)
-        ]
-        return f"{stroke}text-shadow:{', '.join(shadows)};"
-
-    shadows = [f"{shad:.4f}cqw {shad:.4f}cqw {blur:.4f}cqw rgba({r},{g},{b},0.85)"]
-    if blur_val > 0:
-        halo = max(blur * 1.4, shad * 0.9)
-        shadows.append(f"0 0 {halo:.4f}cqw rgba({r},{g},{b},0.55)")
-    return f"{stroke}text-shadow:{', '.join(shadows)};"
-
-
-def subtitle_style_preview(
-    font: str, size: float, position: str, margin: float, primary: str,
-    border: str, outline: float, shadow: float, lyrics: str,
-    x_percent: float = 50, y_percent: float = 90, anchor: str = "2",
-    frame_aspect: float = DEFAULT_FRAME_ASPECT,
-    shadow_blur: float = 0.0,
-    ov_enabled: bool = False,
-    ov_x: float = 50.0,
-    ov_y: float = 14.0,
-    ov_gap: float = 10.0,
-    ov_primary: str = "#FFFFFF",
-    ov_border: str = "#000000",
-    ov_outline: float = 2.0,
-    ov_shadow: float = 2.0,
-    ov_blur: float = 4.0,
-    ov_text1: str = "",
-    ov_font1: str = "",
-    ov_size1: float = 42,
-    ov_text2: str = "",
-    ov_font2: str = "",
-    ov_size2: float = 84,
-    ov_text3: str = "",
-    ov_font3: str = "",
-    ov_size3: float = 46,
-    shadow_style: str = "Drop shadow",
-    shadow_color: str = "#000000",
-    ov_shadow_style: str = "Drop shadow",
-    ov_shadow_color: str = "#000000",
-    artist: str = "",
-    song_title: str = "",
-) -> str:
-    alignment, x, y = subtitle_placement(position, margin, x_percent, y_percent, anchor)
-    column, row = (alignment - 1) % 3, (alignment - 1) // 3
-    align = ("left", "center", "right")[column]
-    safe_font = json.dumps(subtitle_font_name(font), ensure_ascii=False)
-    units = 100 / (ASS_HEIGHT * frame_aspect)
-    primary = primary if re.fullmatch(r"#[0-9a-fA-F]{6}", primary or "") else "#FFFFFF"
-    border = border if re.fullmatch(r"#[0-9a-fA-F]{6}", border or "") else "#000000"
-    text = _studio_lyric_preview({"text": lyrics or "", "timed": True})
-    first = next((line.strip() for line in text.splitlines()
-                  if line.strip() and not re.fullmatch(r"\[[a-zA-Z]+:[^\]]*\]", line.strip())), "공연 가사 자막")
-    sample = html.escape(first[:100])
-    style = (
-        f"font-family:{safe_font},sans-serif;font-size:{float(size) * units}cqw;color:{primary};"
-        f"text-align:{align};"
-        f"{_preview_shadow_css(shadow_style, outline, shadow, shadow_blur, border, shadow_color, units)}"
+    lyrics = lyrics or ""
+    timed = parse_cover_lrc(lyrics, sync_source)
+    blocks = timed or split_lyric_blocks(lyrics, lyric_grouping, sync_source)
+    sample = blocks[0].text if blocks else "공연 가사 자막"
+    preview_language = "ja" if _SUBTITLE_KANA.search(lyrics) else language
+    overlay = _resolve_overlay_config(
+        _build_overlay_config(*overlay_args) if overlay_args else None,
+        artist=artist or "", song_title=song_title or "",
     )
-    overlay_html = ""
-    if ov_enabled:
-        ov_p = ov_primary if re.fullmatch(r"#[0-9a-fA-F]{6}", ov_primary or "") else "#FFFFFF"
-        ov_b = ov_border if re.fullmatch(r"#[0-9a-fA-F]{6}", ov_border or "") else "#000000"
-        ov_shadow_css = _preview_shadow_css(ov_shadow_style, ov_outline, ov_shadow, ov_blur, ov_b, ov_shadow_color, units)
-        ov_items = []
-        overlay = _resolve_overlay_config({"enabled": True, "lines": [
-            {"text": ov_text1, "font": ov_font1, "size": ov_size1},
-            {"text": ov_text2, "font": ov_font2, "size": ov_size2},
-            {"text": ov_text3, "font": ov_font3, "size": ov_size3},
-        ]}, artist=artist or "", song_title=song_title or "")
-        for item in (overlay or {}).get("lines", []):
-            fn = json.dumps(subtitle_font_name(item["font"] or font), ensure_ascii=False)
-            lstyle = (
-                f"font-family:{fn},sans-serif;font-size:{float(item['size']) * units}cqw;color:{ov_p};"
-                f"{ov_shadow_css}"
+    if overlay:
+        # The sample shows the text fully visible, even when the export fades it in.
+        overlay = {**overlay, "duration_sec": 0, "fade_ms": 0}
+    video = resolve_uploaded_path(video_file)
+    try:
+        with tempfile.TemporaryDirectory(prefix="band-style-preview-") as directory:
+            stage = Path(directory)
+            background = stage / "background.png"
+            if video is None:
+                aspect = DEFAULT_FRAME_ASPECT
+                Image.new("RGB", (1920, 1080), "#20292b").save(background)
+            else:
+                pixels, aspect = _style_preview_frame(video, video.stat().st_mtime_ns)
+                background.write_bytes(pixels)
+            ass_path = stage / "preview.ass"
+            write_ass(
+                [CaptionLine(0, 1, sample)], ass_path,
+                title="스타일 미리보기", font=font, font_size=int(size),
+                position=position, primary_color=primary or "#FFFFFF", outline_color=border or "#000000",
+                outline=float(outline), shadow=float(shadow), margin_v=int(margin),
+                x_percent=x_percent, y_percent=y_percent, anchor=anchor, frame_aspect=aspect,
+                shadow_blur=float(shadow_blur), overlay_config=overlay, video_duration=1,
+                shadow_style=shadow_style, shadow_color=shadow_color or "#000000", language=preview_language,
             )
-            ov_items.append(
-                f'<div class="subtitle-overlay-line" '
-                f'style="{html.escape(lstyle, quote=True)}">{html.escape(item["text"])}</div>'
-            )
-        if ov_items:
-            ov_style = f"left:{max(0.0, min(100.0, float(ov_x)))}%;top:{max(0.0, min(100.0, float(ov_y)))}%;gap:{float(ov_gap) * units}cqw"
-            overlay_html = f'<div class="subtitle-overlay-block" style="{ov_style}">{"".join(ov_items)}</div>'
-    geometry = f"--aspect:{frame_aspect};--x:{x}%;--y:{y}%;--shift-x:{-50 * column}%;--shift-y:{-100 + 50 * row}%"
-    custom = "true" if position == "Custom" else "false"
-    return (
-        f'<div class="subtitle-style-stage" data-custom="{custom}" style="{geometry}" '
-        f'aria-label="자막 스타일 미리보기">{overlay_html}<span class="subtitle-lyric-line" style="{html.escape(style, quote=True)}">{sample}</span></div>'
-    )
+            output = stage / "preview.png"
+            run([
+                "ffmpeg", "-nostdin", "-y", "-i", str(background), "-vf", _subtitle_filter(ass_path),
+                "-frames:v", "1", str(output),
+            ])
+            with Image.open(output) as frame:
+                return frame.copy()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise gr.Error("스타일 미리보기 프레임을 만들지 못했습니다.") from exc
 
 
 def timeline_rows(captions: list[dict], filter_mode: str) -> list[list[str]]:
@@ -7553,6 +7709,7 @@ def timeline_rows(captions: list[dict], filter_mode: str) -> list[list[str]]:
         "interpolated": "검토 · 보간",
         "reference": "검토 · 참조",
         "original-draft": "원곡 초안 변환",
+        "manual": "직접 수정",
         "": "기존 모드",
     }
     return [
@@ -7560,9 +7717,12 @@ def timeline_rows(captions: list[dict], filter_mode: str) -> list[list[str]]:
          *(srt_time(caption[key]) if caption[key] is not None else "" for key in ("start", "end")),
          caption["text"],
          f"검토 · {caption['review_reason']}" if caption.get("review_reason")
+         else "검토 · 미배치" if caption.get("start") is None
+         else "검토 · 낮은 일치도" if caption.get("score", 1.0) < 0.45 and caption.get("timing_source") != "manual"
          else labels.get(caption.get("timing_source", ""), "기존 모드")]
         for index, caption in enumerate(captions, 1)
-        if filter_mode != "검토 필요" or caption.get("review_reason")
+        if filter_mode != "검토 필요" or caption.get("review_reason") or caption.get("start") is None
+        or (caption.get("score", 1.0) < 0.45 and caption.get("timing_source") != "manual")
         or caption.get("timing_source") in ("reference", "interpolated", "context-agreement", "music-consensus", "vocal-region")
     ]
 
@@ -7691,6 +7851,45 @@ def _studio_status_only(status: str, reference_choices=None) -> tuple:
     return (skip, skip, skip, skip, status, skip, skip, skip, skip, skip, skip, choices)
 
 
+def _studio_result(ass, srt, mp4, status, source_video, exports=None, review_only=False):
+    captions = []
+    draft_files = [None, None]
+    job_state = None
+    display = mp4
+    if ass:
+        job = Path(ass).parent
+        metadata = json.loads((job / "alignment.json").read_text(encoding="utf-8"))
+        captions = _saved_captions(metadata)
+        draft_files = [str(path) if path.is_file() else None for path in (
+            job / "original-draft.lrc", job / "timing-review.csv",
+        )]
+        video_path = resolve_uploaded_path(source_video)
+        trim_info = metadata.get("song_trim")
+        render_video = job / trim_info["filename"] if trim_info else video_path
+        if (review_only or not mp4) and render_video is not None and render_video.is_file():
+            display = str(render_video)
+        job_state = {
+            "job_dir": str(job), "video_path": str(render_video) if render_video is not None else "",
+            "ass_path": str(ass), "srt_path": str(srt) if srt else "",
+            "mp4_path": str(job / f"{Path(ass).stem}_subtitled.mp4"), "exports": exports or {},
+            "artist": metadata.get("artist", ""), "song_title": metadata.get("song_title", ""),
+            "language": metadata.get("language", "auto"), "duration": float(metadata.get("duration") or 0.0),
+            "title_start": max(0.0, float(metadata.get("song_start") or 0.0) - TITLE_LEAD_IN),
+            "frame_aspect": (metadata.get("ass_style") or {}).get("frame_aspect", DEFAULT_FRAME_ASPECT),
+        }
+    filter_mode = "검토 필요" if review_only else "전체"
+    downloads = [gr.update(value=path, interactive=bool(path)) for path in (ass, srt, mp4)]
+    extras = [gr.update(value=path, interactive=bool(path), visible=bool(path)) for path in draft_files]
+    return (*downloads, display, status, captions, filter_mode, timeline_rows(captions, filter_mode), *extras,
+            job_state, gr.update(choices=[], value=None, visible=False))
+
+
+def _saved_captions(metadata: dict) -> list[dict]:
+    placed = [{**row, "lyric_index": row.get("lyric_index") or index}
+              for index, row in enumerate(metadata["captions"], 1)]
+    return sorted([*placed, *metadata.get("unplaced_review", [])], key=lambda row: row["lyric_index"])
+
+
 def subtitle_worker_result(args: list) -> tuple | dict:
     try:
         return create_subtitles(*args, prompt_reference_choice=True)
@@ -7715,37 +7914,7 @@ def create_subtitles_for_studio(request: gr.Request, *args):
     if isinstance(result, dict):
         return _studio_status_only(result["status"], [tuple(choice) for choice in result["reference_choices"]])
     ass, srt, mp4, status, _preview = result
-    captions = []
-    draft_files = [None, None]
-    job_state = None
-    if ass:
-        job = Path(ass).parent
-        metadata = json.loads((job / "alignment.json").read_text(encoding="utf-8"))
-        captions = metadata["captions"]
-        draft_files = [str(path) if path.is_file() else None for path in (
-            job / "original-draft.lrc", job / "timing-review.csv",
-        )]
-        captions = sorted([*captions, *metadata.get("unplaced_review", [])], key=lambda row: row["lyric_index"])
-        video_path = resolve_uploaded_path(args[0])
-        trim_info = metadata.get("song_trim")
-        render_video = job / trim_info["filename"] if trim_info else video_path
-        job_state = {
-            "job_dir": str(job),
-            "video_path": str(render_video) if render_video is not None else "",
-            "ass_path": str(ass),
-            "srt_path": str(srt) if srt else "",
-            "mp4_path": str(job / f"{Path(ass).stem}_subtitled.mp4"),
-            "artist": metadata.get("artist", ""),
-            "song_title": metadata.get("song_title", ""),
-            "duration": float(metadata.get("duration") or 0.0),
-            "title_start": max(0.0, float(metadata.get("song_start") or 0.0) - SONG_TRIM_BEFORE),
-            "frame_aspect": subtitle_frame_aspect(video_path) if video_path is not None else DEFAULT_FRAME_ASPECT,
-        }
-    filter_mode = "전체"
-    downloads = [gr.update(value=path, interactive=bool(path)) for path in (ass, srt, mp4)]
-    extras = [gr.update(value=path, interactive=bool(path), visible=bool(path)) for path in draft_files]
-    return (*downloads, mp4, status, captions, filter_mode, timeline_rows(captions, filter_mode), *extras,
-            job_state, gr.update(choices=[], value=None, visible=False))
+    return _studio_result(ass, srt, mp4, status, args[0])
 
 
 def create_subtitles_for_studio_with_overlay(request: gr.Request, *args):
@@ -7754,6 +7923,201 @@ def create_subtitles_for_studio_with_overlay(request: gr.Request, *args):
     overlay_config = _build_overlay_config(*args[-22:])
     base = (*args[:34], overlay_config, *args[34:-22])
     return create_subtitles_for_studio(request, *base)
+
+
+def _batch_rows(rows: list[list[str]] | object) -> list[list[str]]:
+    values = rows.values.tolist() if hasattr(rows, "values") else list(rows or [])
+    return [row for row in values if row and row[0]]
+
+
+_batch_workspace_lock = Lock()
+
+
+def _read_batch_workspace() -> dict:
+    try:
+        return json.loads((DATA_ROOT / "batch-workspace.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_batch_workspace(**changes) -> None:
+    with _batch_workspace_lock:
+        workspace = {**_read_batch_workspace(), **changes}
+        _atomic_json(DATA_ROOT / "batch-workspace.json", workspace)
+
+
+def _atomic_json(path: Path, data: dict) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        temporary_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _save_batch_workspace(rows, overrides, results) -> None:
+    _write_batch_workspace(rows=[row[:4] for row in _batch_rows(rows)], overrides=overrides or {}, results=results or {})
+
+
+def _save_batch_settings(*settings) -> None:
+    _write_batch_workspace(settings=settings)
+
+
+def _remember_workspace_tab(tab: str) -> None:
+    _write_batch_workspace(tab=tab)
+
+
+def _restore_batch_workspace(*defaults):
+    workspace = _read_batch_workspace()
+    rows = _batch_rows(workspace.get("rows", []))
+    overrides = workspace.get("overrides", {})
+    results = workspace.get("results", {})
+    with _batch_jobs_lock:
+        active = bool(_active_batch_jobs)
+    for result in results.values():
+        if not active and result.get("status") == "진행 중":
+            result.update(status="중단", log=f"{result['log']} · 탭을 다시 열기 전에 중단됨")
+    videos = [row[0] for row in rows if Path(row[0]).is_file()]
+    settings = workspace.get("settings", [])
+    restored_settings = [settings[index] if index < len(settings) else gr.skip() for index in range(len(defaults))]
+    return (videos or None, _batch_review_table(rows, overrides, results), overrides, results,
+            *_batch_result_display(rows, results), *restored_settings)
+
+
+def _load_studio_workspace(*defaults):
+    restored = _restore_batch_workspace(*defaults)
+    tab = _read_batch_workspace().get("tab", "batch" if restored[1] else "single")
+    return (*restored, gr.Tabs(selected=tab))
+
+
+def _batch_metadata(artist, title, language) -> tuple[str, str, str]:
+    language = (language or "").strip().lower()
+    language = {"자동": "auto", "한국어": "ko", "영어": "en", "일본어": "ja"}.get(language, language)
+    return (artist or "").strip(), (title or "").strip(), language if language in {"ko", "en", "ja"} else "auto"
+
+
+def _batch_song_sources(source: dict, identity: tuple[str, str]) -> dict:
+    query = source.get("source_query")
+    if query is None or tuple(query) == identity:
+        return source
+    retained = {key: value for key, value in source.items()
+                if key not in {"source_query", "source_status", "lyric_candidates", "reference_candidates"}}
+    if any(candidate["text"] == source.get("lyrics") for candidate in source.get("lyric_candidates", [])):
+        retained.pop("lyrics", None)
+    if any(url == source.get("reference_url") for _, url in source.get("reference_candidates", [])):
+        retained.pop("reference_url", None)
+    return retained
+
+
+def _batch_source_editor(override: dict) -> tuple:
+    candidates = override.get("lyric_candidates", [])
+    references = override.get("reference_candidates", [])
+    lyrics = override.get("lyrics", "")
+    reference_url = override.get("reference_url", "")
+    choice = next((str(i) for i, candidate in enumerate(candidates) if candidate["text"] == lyrics), None)
+    return (
+        lyrics, reference_url,
+        gr.update(choices=[(candidate["label"], str(i)) for i, candidate in enumerate(candidates)], value=choice),
+        gr.update(choices=references, value=reference_url if any(url == reference_url for _, url in references) else None),
+        override.get("source_status", "검색하거나 가사와 원곡 URL을 직접 입력하세요."),
+    )
+
+
+def _batch_review_table(rows, overrides: dict | None, results: dict | None) -> list[list[str]]:
+    table = []
+    for row in _batch_rows(rows):
+        path = row[0]
+        source = _batch_song_sources((overrides or {}).get(path, {}), tuple(row[1:3]))
+        lyrics, url = source.get("lyrics"), source.get("reference_url")
+        lyric_label = next((item["label"] for item in source.get("lyric_candidates", []) if item["text"] == lyrics), "직접 입력")
+        reference_label = next((label for label, value in source.get("reference_candidates", []) if value == url), url)
+        empty_label = "후보 미적용 · 자동 시도" if "source_status" in source else "미검색 · 자동 시도"
+        table.append([*row[:4], lyric_label if lyrics else empty_label, reference_label if url else empty_label,
+                      (results or {}).get(path, {}).get("status", "대기")])
+    return table
+
+
+def _batch_edit_table(rows, overrides, results, selected, *, persist=False):
+    table = [[row[0], *_batch_metadata(*row[1:4])] for row in _batch_rows(rows)]
+    overrides = overrides or {}
+    if persist:
+        _save_batch_workspace(table, overrides, results)
+    review = _batch_review_table(table, overrides, results)
+    if review == rows:
+        return (gr.skip(),) * 6
+    editor = (gr.skip(),) * 5
+    if 0 <= selected < len(table):
+        path, artist, title, _ = table[selected]
+        previous = overrides.get(path, {})
+        current = _batch_song_sources(previous, (artist, title))
+        if current is not previous:
+            editor = _batch_source_editor(current)
+    return (review, *editor)
+
+
+def _batch_review_sources(rows, overrides, results, selected, progress=gr.Progress(), *, selected_only=False, persist=False):
+    table = _batch_rows(rows)
+    if selected_only:
+        table = table[selected:selected + 1] if 0 <= selected < len(table) else []
+    if not table:
+        return gr.skip(), gr.skip()
+    updated = dict(overrides or {})
+    searched = {}
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        for index, (path, artist, title, *_) in enumerate(table, 1):
+            progress((index - 1, len(table)), desc=f"가사·원곡 검색 [{index}/{len(table)}] {title}")
+            identity = (artist, title)
+            source = _batch_song_sources(updated.get(path, {}), identity)
+            if not artist or not title:
+                updated[path] = {**source, "source_query": identity, "source_status": "아티스트와 곡 제목을 입력한 후 검색하세요."}
+                continue
+            key = (artist.casefold(), title.casefold())
+            if key not in searched:
+                lyrics_future = workers.submit(search_studio_lyrics, artist, title)
+                reference_future = workers.submit(search_studio_references, artist, title)
+                try:
+                    lyrics_state, _, _, _, lyric_status = lyrics_future.result()
+                except Exception as exc:
+                    lyrics_state, lyric_status = None, f"가사 검색 오류: {exc}"
+                try:
+                    reference_state, ref_choice, _, _, ref_status = reference_future.result()
+                except Exception as exc:
+                    reference_state, ref_choice, ref_status = None, {}, f"원곡 검색 오류: {exc}"
+                candidates = (lyrics_state or {}).get("candidates", [])
+                restrictions = (reference_state or {}).get("restrictions", {})
+                references = [(label, url) for label, url in ref_choice.get("choices", []) if url in restrictions and not restrictions[url]]
+                searched[key] = candidates, references, f"{lyric_status}\n{ref_status}"
+            candidates, references, status = searched[key]
+            updated[path] = {
+                **source, "source_query": identity, "lyric_candidates": candidates,
+                "reference_candidates": references, "source_status": status,
+                "lyrics": source.get("lyrics") or (candidates[0]["text"] if candidates else ""),
+                "reference_url": source.get("reference_url") or (references[0][1] if references else ""),
+            }
+    if persist:
+        _save_batch_workspace(rows, updated, results)
+    return _batch_review_table(rows, updated, results), updated
+
+
+def _batch_choose_source(selected, rows, overrides, choice, *, reference=False):
+    table = _batch_rows(rows)
+    if not 0 <= selected < len(table):
+        return gr.skip()
+    path, artist, title, *_ = table[selected]
+    source = _batch_song_sources((overrides or {}).get(path, {}), (artist, title))
+    if reference:
+        return choice if any(url == choice for _, url in source.get("reference_candidates", [])) else gr.skip()
+    candidate = _studio_lyric_choice({"candidates": source.get("lyric_candidates", [])}, choice)
+    return candidate["text"] if candidate else gr.skip()
+
+
+def _batch_refresh_source_editor(selected, rows, overrides):
+    table = _batch_rows(rows)
+    if not 0 <= selected < len(table):
+        return (gr.skip(),) * 5
+    path, artist, title, *_ = table[selected]
+    return _batch_source_editor(_batch_song_sources((overrides or {}).get(path, {}), (artist, title)))
 
 
 def _batch_select_video(
@@ -7771,22 +8135,23 @@ def _batch_select_video(
     ov_font3: str,
     ov_size3: float,
 ):
-    table = rows.values.tolist() if hasattr(rows, "values") else list(rows or [])
+    table = _batch_rows(rows)
     idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
     if not isinstance(idx, int) or idx < 0 or idx >= len(table):
-        return (gr.skip(),) * 18
+        return (gr.skip(),) * 23
     row = table[idx]
     vpath = str(row[0] if len(row) > 0 else "").strip()
-    ov = (overrides or {}).get(vpath, {})
+    metadata = _batch_metadata(*row[1:4])
+    ov = _batch_song_sources((overrides or {}).get(vpath, {}), metadata[:2])
     custom = bool(ov.get("ov_custom", False))
     info = f"**선택된 영상 [{idx + 1}]:** `{Path(vpath).name or vpath}`"
     return (
         idx,
         info,
-        str(row[1] if len(row) > 1 else ""),
-        str(row[2] if len(row) > 2 else ""),
-        str(row[3] if len(row) > 3 else "auto") or "auto",
-        str(ov.get("lyrics", "")),
+        *_batch_source_editor(ov),
+        ov.get("lyric_grouping", "Every non-empty line"),
+        ov.get("sync_source", "All lines"),
+        gr.update(visible=True),
         custom,
         gr.update(visible=custom),
         bool(ov.get("ov_enabled", ov_enabled)),
@@ -7799,6 +8164,7 @@ def _batch_select_video(
         str(ov.get("ov_text3", ov_text3)),
         ov.get("ov_font3") or ov_font3,
         float(ov.get("ov_size3", ov_size3)),
+        "",
     )
 
 
@@ -7806,9 +8172,6 @@ def _batch_save_override(
     sel_idx: int,
     rows: list[list[str]] | object,
     overrides: dict | None,
-    artist_val: str,
-    title_val: str,
-    lang_val: str,
     lyrics_val: str,
     ov_custom: bool,
     ov_enabled: bool,
@@ -7821,20 +8184,28 @@ def _batch_save_override(
     ov_text3: str,
     ov_font3: str,
     ov_size3: float,
+    reference_url: str = "",
+    results: dict | None = None,
+    lyric_grouping: str = "Every non-empty line",
+    sync_source: str = "All lines",
+    *,
+    persist=False,
 ):
-    table = [list(r) for r in (rows.values.tolist() if hasattr(rows, "values") else list(rows or []))]
+    table = [list(r) for r in _batch_rows(rows)]
     if not isinstance(sel_idx, int) or sel_idx < 0 or sel_idx >= len(table):
-        return gr.skip(), gr.skip(), gr.update(visible=bool(ov_custom))
+        return (gr.skip(),) * 9
     row = table[sel_idx]
     vpath = str(row[0] if len(row) > 0 else "").strip()
-    while len(row) < 4:
-        row.append("")
-    row[1] = str(artist_val or "").strip()
-    row[2] = str(title_val or "").strip()
-    row[3] = str(lang_val or "auto").strip() or "auto"
+    metadata = _batch_metadata(*row[1:4])
+    identity = metadata[:2]
+    previous = (overrides or {}).get(vpath, {})
+    reference_url = (reference_url or "").strip()
+    previous = _batch_song_sources({**previous, "lyrics": (lyrics_val or "").strip(), "reference_url": reference_url}, identity)
+    row[1:4] = metadata
     new_overrides = dict(overrides or {})
     new_overrides[vpath] = {
-        "lyrics": lyrics_val or "",
+        **previous,
+        "lyric_grouping": lyric_grouping, "sync_source": sync_source,
         "ov_custom": bool(ov_custom),
         "ov_enabled": bool(ov_enabled),
         "ov_text1": ov_text1 or "",
@@ -7847,24 +8218,201 @@ def _batch_save_override(
         "ov_font3": ov_font3 or "",
         "ov_size3": int(ov_size3),
     }
-    return table, new_overrides, gr.update(visible=bool(ov_custom))
+    if persist:
+        _save_batch_workspace(table, new_overrides, results)
+    return (_batch_review_table(table, new_overrides, results), new_overrides, gr.update(visible=bool(ov_custom)),
+            *_batch_source_editor(new_overrides[vpath]), "이 영상의 변경 사항을 저장했습니다.")
 
 
-def selected_timestamp(captions: list[dict], filter_mode: str, event: gr.SelectData) -> float:
+def select_timing_cue(captions: list[dict], filter_mode: str, job: dict | None, event: gr.SelectData):
     rows = timeline_rows(captions, filter_mode)
     index = event.index[0] if isinstance(event.index, (list, tuple)) else event.index
-    if not isinstance(index, int) or not 0 <= index < len(rows):
-        return -1
+    if not job or not isinstance(index, int) or not 0 <= index < len(rows):
+        return (gr.skip(),) * 5
     visible_number = int(rows[index][0])
     for number, caption in enumerate(captions, 1):
         if (caption.get("lyric_index") or number) == visible_number:
-            return float(caption["start"]) if caption["start"] is not None else -1
-    return -1
+            start, end = caption.get("start"), caption.get("end")
+            label = f"{visible_number}번 · {caption['text']}"
+            if start is None:
+                before = next((row for row in reversed(captions[:number - 1]) if row.get("end") is not None), None)
+                after = next((row for row in captions[number:] if row.get("start") is not None), None)
+                left = before["end"] if before else 0.0
+                right = after["start"] if after else job["duration"]
+                low = before["lyric_index"] if before else 0
+                high = after["lyric_index"] if after else len(captions) + 1
+                estimate = left + max(0.0, right - left) * (visible_number - low) / max(1, high - low)
+                return (visible_number, None, None, f"{label}\n미배치 · 예상 위치 {estimate:.2f}초", max(0, estimate - 1.0))
+            return visible_number, round(start, 3), round(end, 3), label, max(0, start - 1.0)
+    return (gr.skip(),) * 5
+
+
+def _retime_captions(rows: list[dict], duration: float, selected: int, start, end, offset=None):
+    placed = [dict(row) for row in rows if row.get("start") is not None]
+    unplaced = [row for row in rows if row.get("start") is None]
+    if offset is not None:
+        if not placed or not math.isfinite(offset) or not offset:
+            raise gr.Error("전체 자막을 이동할 초를 입력하세요.")
+        first, last = placed[0], placed[-1]
+        first_minimum = min(0.05, first["end"] - first["start"])
+        last_minimum = min(0.05, last["end"] - last["start"])
+        lower = min(0.0, first_minimum - first["end"])
+        upper = max(0.0, duration - last["start"] - last_minimum)
+        delta = max(lower, min(offset, upper))
+        if abs(delta) < 0.001:
+            raise gr.Error("영상 시작 또는 끝에 자막이 붙어 있어 그 방향으로 이동할 수 없습니다.")
+        clipped = any(row["start"] + delta < 0 or row["end"] + delta > duration for row in (first, last))
+        for row in placed:
+            row.update(start=max(0.0, row["start"] + delta), end=min(duration, row["end"] + delta))
+        message = f"전체 자막 {delta:+.3f}초 이동" + (" · 영상 범위에서 끝 시각 조정" if clipped else "")
+    else:
+        cue = next((row for row in rows if row["lyric_index"] == selected), None)
+        if cue is None:
+            raise gr.Error("타임라인에서 수정할 가사 줄을 선택하세요.")
+        if start is None or end is None or not all(math.isfinite(value) for value in (start, end)) or not 0 <= start < end <= duration:
+            raise gr.Error("영상 범위 안에서 시작과 종료 시간을 초 단위로 입력하세요.")
+        placed = [row for row in placed if row["lyric_index"] != selected]
+        previous = next((row for row in reversed(placed) if row["lyric_index"] < selected), None)
+        following = next((row for row in placed if row["lyric_index"] > selected), None)
+        if previous is not None and previous["end"] > start:
+            if start < previous["start"] + 0.05:
+                raise gr.Error("시작 시간이 앞 가사와 너무 많이 겹칩니다. 앞 가사의 시간을 먼저 조정하세요.")
+            previous["end"] = start
+        if following is not None and following["start"] < end:
+            if end > following["end"] - 0.05:
+                raise gr.Error("종료 시간이 뒤 가사와 너무 많이 겹칩니다. 뒤 가사의 시간을 먼저 조정하세요.")
+            following["start"] = end
+        placed.append({**cue, "start": start, "end": end, "timing_source": "manual", "review_reason": ""})
+        unplaced = [row for row in unplaced if row["lyric_index"] != selected]
+        message = f"{selected}번 가사 시간 수정"
+    caption_fields = CaptionLine.__dataclass_fields__
+    cues = [CaptionLine(**{key: value for key, value in row.items() if key in caption_fields})
+            for row in sorted(placed, key=lambda row: row["lyric_index"])]
+    validate_caption_sequence(cues, len(placed))
+    return cues, unplaced, message
+
+
+_timing_edit_lock = Lock()
+
+
+def _publish_timing_files(files) -> None:
+    with ExitStack() as cleanup:
+        staged = []
+        directories = {}
+        for source, target in files:
+            if target.parent not in directories:
+                directories[target.parent] = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=target.parent)))
+            temporary = directories[target.parent]
+            ready = temporary / target.name
+            backup = temporary / f"{target.name}.previous"
+            shutil.copy2(source, ready)
+            staged.append((ready, target, backup))
+        replaced = []
+        try:
+            for ready, target, backup in staged:
+                if target.exists():
+                    target.replace(backup)
+                replaced.append((target, backup))
+                ready.replace(target)
+        except OSError:
+            for target, backup in reversed(replaced):
+                if backup.exists():
+                    backup.replace(target)
+                else:
+                    target.unlink(missing_ok=True)
+            raise
+
+
+def save_timing_review(job, selected, start, end, offset, burn_mp4, filter_mode, batch_rows, batch_results, *, whole_song=False):
+    if not job or not job.get("srt_path"):
+        raise gr.Error("먼저 자막을 생성하거나 일괄 처리 결과를 검토용으로 여세요.")
+    with _timing_edit_lock:
+        directory = Path(job["job_dir"])
+        metadata_path = directory / "alignment.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        ass_style = metadata.get("ass_style")
+        if not ass_style:
+            raise gr.Error("이 작업의 자막 스타일 정보가 없습니다. 자막을 다시 생성한 뒤 수정하세요.")
+        if whole_song and offset is None:
+            raise gr.Error("이동할 초를 입력하세요.")
+        cues, unplaced, message = _retime_captions(_saved_captions(metadata), job["duration"], selected,
+                                                    start, end, offset if whole_song else None)
+        metadata.update(captions=[cue.__dict__ for cue in cues], unplaced_review=unplaced,
+                        caption_count=len(cues), mp4_timing_current=bool(burn_mp4))
+        outputs = {"srt": Path(job["srt_path"]), "ass": Path(job["ass_path"]), "review": directory / "timing-review.csv"}
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            stage = Path(temporary)
+            write_srt(cues, stage / outputs["srt"].name)
+            write_ass(cues, stage / outputs["ass"].name, **ass_style)
+            _write_reference_review_csv(stage / outputs["review"].name, cues, unplaced)
+            if burn_mp4:
+                outputs["mp4"] = Path(job["mp4_path"])
+                burn_subtitles(Path(job["video_path"]), stage / outputs["ass"].name, stage / outputs["mp4"].name)
+            _atomic_json(stage / metadata_path.name, metadata)
+            publish = []
+            for format_name, target in outputs.items():
+                publish.append((stage / target.name, target))
+                exported = job.get("exports", {}).get(format_name)
+                if exported and Path(exported) != target:
+                    publish.append((stage / target.name, Path(exported)))
+            publish.append((stage / metadata_path.name, metadata_path))
+            _publish_timing_files(publish)
+    rows = _saved_captions(metadata)
+    mp4 = str(outputs["mp4"]) if burn_mp4 else None
+    detail = "SRT·ASS·MP4 갱신" if burn_mp4 else "SRT·ASS 갱신 · MP4는 필요할 때 다시 구우세요"
+    corrected = next((row for row in rows if row["lyric_index"] == selected), {})
+    updated_batch = (gr.skip(), gr.skip())
+    batch_video = job.get("batch_video")
+    if batch_video in (batch_results or {}):
+        result = batch_results[batch_video]
+        files = [*map(str, outputs.values())]
+        trimmed_video = result.get("mp4")
+        if trimmed_video and trimmed_video == job["video_path"]:
+            files.append(trimmed_video)
+        batch_results = {**batch_results, batch_video: {**result, "files": files, "mp4": mp4 or trimmed_video}}
+        _write_batch_workspace(results=batch_results)
+        updated_batch = (batch_results, _batch_result_display(batch_rows, batch_results)[1])
+    return (rows, timeline_rows(rows, filter_mode), corrected.get("start"), corrected.get("end"),
+            gr.update(value=str(outputs["ass"]), interactive=True), gr.update(value=str(outputs["srt"]), interactive=True),
+            gr.update(value=str(outputs["review"]), interactive=True, visible=True),
+            gr.update(value=mp4, interactive=bool(mp4)), mp4 or job["video_path"],
+            f"{message} · {detail}", *updated_batch)
 
 
 def _browse_output_folder(current_dir: str = "") -> object:
     """Open a native folder picker dialog and return the chosen directory."""
     initial = current_dir.strip() if current_dir and Path(current_dir.strip()).is_dir() else str(DATA_ROOT)
+    if os.name == "nt":
+        script = r"""
+        $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        Add-Type -AssemblyName System.Windows.Forms
+        $owner = [System.Windows.Forms.Form]::new()
+        $owner.TopMost = $true
+        $owner.ShowInTaskbar = $false
+        $dialog = [System.Windows.Forms.FolderBrowserDialog]::new()
+        try {
+            $dialog.Description = '결과 저장 폴더 선택'
+            $dialog.SelectedPath = $env:BAND_LYRIC_SYNC_PICKER_PATH
+            if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+                [Console]::WriteLine($dialog.SelectedPath)
+            }
+        } finally {
+            $dialog.Dispose()
+            $owner.Dispose()
+        }
+        """
+        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        try:
+            chosen = subprocess.check_output(
+                [str(powershell), "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", encoded],
+                env={**os.environ, "BAND_LYRIC_SYNC_PICKER_PATH": initial}, text=True, encoding="utf-8",
+                creationflags=subprocess.CREATE_NO_WINDOW, timeout=300,
+            ).strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise gr.Error("Windows 폴더 선택 창을 열지 못했습니다.") from exc
+        return chosen or gr.skip()
     script = (
         "import tkinter as tk\n"
         "from tkinter import filedialog\n"
@@ -7903,19 +8451,64 @@ def _populate_batch_rows(files: list | None) -> list[list[str]]:
     return rows
 
 
+def _batch_result_display(rows, results: dict) -> tuple[str, list[str]]:
+    entries = [results[row[0]] for row in _batch_rows(rows) if row[0] in results]
+    return "\n".join(entry["log"] for entry in entries), [path for entry in entries for path in entry.get("files", [])
+                                                        if Path(path).is_file()]
+
+
+def _refresh_batch_files(files, rows, overrides, results, *, persist=False):
+    previous = {row[0]: row[:4] for row in _batch_rows(rows)}
+    current = [previous.get(row[0], row) for row in _populate_batch_rows(files)]
+    paths = {row[0] for row in current}
+    overrides = {path: value for path, value in (overrides or {}).items() if path in paths}
+    results = {path: value for path, value in (results or {}).items() if path in paths}
+    if persist:
+        _save_batch_workspace(current, overrides, results)
+    return (_batch_review_table(current, overrides, results), overrides, results, -1,
+            gr.update(visible=False), *_batch_result_display(current, results))
+
+
 _active_batch_jobs: dict[str, Event] = {}
 _batch_jobs_lock = Lock()
+_batch_export_lock = Lock()
 
 
 def stop_batch_job(request: gr.Request) -> None:
     with _batch_jobs_lock:
-        stopped = _active_batch_jobs.get(request.session_hash)
+        stopped = _active_batch_jobs.get(request.session_hash) or next(iter(_active_batch_jobs.values()), None)
         if stopped is not None:
             stopped.set()
     if stopped is None:
         gr.Info("중단할 일괄 작업이 없습니다.")
     else:
         gr.Info("일괄 작업을 중단하는 중입니다.")
+
+
+def _export_batch_files(dest_dir: Path, base: str, outputs) -> tuple[str, list[str]]:
+    with tempfile.TemporaryDirectory(dir=dest_dir) as staging:
+        staged = []
+        for src, suffix in outputs:
+            if src and Path(src).is_file():
+                temporary_file = Path(staging) / f"result{suffix}"
+                shutil.copy2(src, temporary_file)
+                staged.append((temporary_file, suffix, str(src)))
+        with _batch_export_lock:
+            slug = base
+            version = 2
+            while any((dest_dir / f"{slug}{suffix}").exists() for _, suffix in outputs):
+                slug = f"{base}_{version}"
+                version += 1
+            committed = []
+            try:
+                for temporary_file, suffix, _ in staged:
+                    committed.append(temporary_file.rename(dest_dir / f"{slug}{suffix}"))
+            except OSError:
+                for path in committed:
+                    path.unlink(missing_ok=True)
+                raise
+    # Gradio serves the original job files when the export directory is outside DATA_ROOT.
+    return slug, [src for _, _, src in staged]
 
 
 def _run_batch_subtitles(
@@ -7947,48 +8540,77 @@ def _run_batch_subtitles(
     batch_overrides: dict | None = None,
     *overlay_args,
     trim_song: bool = False,
+    previous_results: dict | None = None,
+    retry_index: int | None = None,
+    resume: bool = False,
+    persist: bool = False,
 ):
-    import shutil
+    table = _batch_rows(rows)
+    results = dict(previous_results or {})
 
-    table = rows.values.tolist() if hasattr(rows, "values") else list(rows or [])
+    def update(message: str = ""):
+        if persist:
+            _save_batch_workspace(table, batch_overrides, results)
+        logs, exported = _batch_result_display(table, results)
+        return ("\n".join(filter(None, (logs, message))), exported, dict(results),
+                _batch_review_table(table, batch_overrides, results))
+
     if not table:
-        yield "처리할 영상이 없습니다.", []
+        yield update("처리할 영상이 없습니다.")
         return
-    with _batch_jobs_lock:
-        if request.session_hash in _active_batch_jobs:
-            yield "이미 일괄 작업이 진행 중입니다.", []
+    jobs = list(enumerate(table, 1))
+    if retry_index is not None:
+        if not 0 <= retry_index < len(table) or results.get(table[retry_index][0], {}).get("status") not in {"실패", "중단"}:
+            yield update("목록에서 실패하거나 중단된 영상을 선택하세요.")
             return
-        stopped = _active_batch_jobs[request.session_hash] = Event()
+        jobs = [jobs[retry_index]]
+    elif resume:
+        jobs = [(index, row) for index, row in jobs if results.get(row[0], {}).get("status") not in {"완료", "실패"}]
+        if not jobs:
+            yield update("이어 처리할 대기 영상이 없습니다. 실패한 영상은 목록에서 선택해 재실행하세요.")
+            return
+    with _batch_jobs_lock:
+        active = bool(_active_batch_jobs) if persist else request.session_hash in _active_batch_jobs
+        if not active:
+            stopped = _active_batch_jobs[request.session_hash] = Event()
+    if active:
+        yield "이미 일괄 작업이 진행 중입니다.", gr.skip(), gr.skip(), gr.skip()
+        return
 
-    logs: list[str] = []
-    exported: list[str] = []
     total = len(table)
     try:
         dest_dir = Path((output_dir or "").strip() or (DATA_ROOT / "batch_outputs"))
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            yield f"저장 폴더를 사용할 수 없습니다. {exc}", []
+            yield update(f"저장 폴더를 사용할 수 없습니다. {exc}")
             return
+        if retry_index is None and not resume:
+            results.clear()
         common_overlay = _build_overlay_config(*overlay_args) if len(overlay_args) in (20, 22) else None
-        for idx, row in enumerate(table, 1):
+        for idx, row in jobs:
             if stopped.is_set():
-                logs.append("사용자에 의해 일괄 작업이 중단되었습니다.")
-                yield "\n".join(logs), exported
+                yield update("사용자에 의해 일괄 작업이 중단되었습니다.")
                 break
             video_path = str(row[0] if len(row) > 0 else "").strip()
             artist_val = str(row[1] if len(row) > 1 else "").strip()
             title_val = str(row[2] if len(row) > 2 else "").strip()
             lang_val = str(row[3] if len(row) > 3 else "auto").strip() or "auto"
+            song = f"{artist_val} - {title_val}" if artist_val and title_val else Path(video_path).name
+
+            def set_result(state: str, detail: str = "", files: list[str] | None = None, **job) -> None:
+                results[video_path] = {"status": state, "log": f"[{idx}/{total}] {state}: {song}{detail}",
+                                       "files": files or [], **job}
+
             if not video_path or not Path(video_path).is_file():
-                logs.append(f"[{idx}/{total}] 건너뜀: 파일을 찾을 수 없음 ({video_path})")
-                yield "\n".join(logs), exported
+                set_result("실패", " (파일을 찾을 수 없음)")
+                yield update()
                 continue
             if not artist_val or not title_val:
-                logs.append(f"[{idx}/{total}] 건너뜀: 아티스트·곡 제목 필요 ({Path(video_path).name})")
-                yield "\n".join(logs), exported
+                set_result("실패", " (아티스트·곡 제목 필요)")
+                yield update()
                 continue
-            override = (batch_overrides or {}).get(video_path, {})
+            override = _batch_song_sources((batch_overrides or {}).get(video_path, {}), (artist_val, title_val))
             row_lyrics = str(override.get("lyrics") or "")
             row_overlay = common_overlay
             if override.get("ov_custom") and common_overlay is not None:
@@ -7996,16 +8618,17 @@ def _run_batch_subtitles(
                     **common_overlay,
                     "enabled": bool(override.get("ov_enabled", True)),
                     "lines": [
-                        {"text": override.get("ov_text1", ""), "font": override.get("ov_font1", ""), "size": int(override.get("ov_size1", 42))},
-                        {"text": override.get("ov_text2", ""), "font": override.get("ov_font2", ""), "size": int(override.get("ov_size2", 84))},
-                        {"text": override.get("ov_text3", ""), "font": override.get("ov_font3", ""), "size": int(override.get("ov_size3", 46))},
+                        {"text": override.get(f"ov_text{line}", ""), "font": override.get(f"ov_font{line}", ""),
+                         "size": int(override.get(f"ov_size{line}", size))}
+                        for line, size in enumerate(DEFAULT_TITLE_SIZES, 1)
                     ],
                 }
-            logs.append(f"[{idx}/{total}] 진행 중: {artist_val} - {title_val} ({Path(video_path).name})")
-            yield "\n".join(logs), exported
+            set_result("진행 중", f" ({Path(video_path).name})")
+            yield update()
             args = (
-                video_path, None, "", artist_val, title_val, row_lyrics,
-                "Every non-empty line", "All lines", alignment_mode, 0.0, "",
+                video_path, None, override.get("reference_url", ""), artist_val, title_val, row_lyrics,
+                override.get("lyric_grouping", "Every non-empty line"), override.get("sync_source", "All lines"),
+                alignment_mode, 0.0, "",
                 True, True, "Piecewise anchors", font, int(font_size), position, int(margin_v),
                 primary_color, outline_color, float(outline), float(shadow), model_size, lang_val,
                 bool(separate_first), burn_video, asr_backend,
@@ -8014,57 +8637,74 @@ def _run_batch_subtitles(
             )
             try:
                 result = _run_subtitle_worker(args, stopped)
-                if stopped.is_set() or result is None:
-                    logs[-1] = f"[{idx}/{total}] 중단됨: {artist_val} - {title_val}"
-                    yield "\n".join(logs), exported
-                    break
-                if isinstance(result, dict) and result.get("reference_choices"):
+                if not stopped.is_set() and not args[2] and isinstance(result, dict) and result.get("reference_choices"):
                     ref_url = result["reference_choices"][0][1]
                     args = (*args[:2], ref_url, *args[3:])
                     result = _run_subtitle_worker(args, stopped)
-                    if stopped.is_set() or result is None:
-                        logs[-1] = f"[{idx}/{total}] 중단됨: {artist_val} - {title_val}"
-                        yield "\n".join(logs), exported
-                        break
+                if stopped.is_set() or result is None:
+                    set_result("중단")
+                    yield update()
+                    break
                 if isinstance(result, dict):
-                    logs[-1] = f"[{idx}/{total}] 실패: {artist_val} - {title_val} ({result.get('status', '원곡 선택 필요')})"
-                    yield "\n".join(logs), exported
+                    set_result("실패", f" ({result.get('status', '원곡 선택 필요')})")
+                    yield update()
                     continue
                 ass_p, srt_p, mp4_p, preview_or_err, _ = result
                 if not srt_p:
-                    logs[-1] = f"[{idx}/{total}] 실패: {artist_val} - {title_val} ({preview_or_err})"
-                    yield "\n".join(logs), exported
+                    set_result("실패", f" ({preview_or_err})")
+                    yield update()
                     continue
-                slug = safe_slug(f"{Path(video_path).stem}")
                 review = Path(srt_p).with_name("timing-review.csv")
                 mp4_suffix = "_trimmed.mp4" if trim_song and not burn_video else "_subtitled.mp4"
                 outputs = ((srt_p, ".srt"), (ass_p, ".ass"), (mp4_p, mp4_suffix), (review, "_timing-review.csv"))
-                base = slug
-                version = 2
-                while any((dest_dir / f"{slug}{suffix}").exists() for _, suffix in outputs):
-                    slug = f"{base}_{version}"
-                    version += 1
-                for src, suffix in outputs:
-                    if src and Path(src).is_file():
-                        target = dest_dir / f"{slug}{suffix}"
-                        shutil.copy2(src, target)
-                        # Gradio serves job files from DATA_ROOT even when the requested folder is outside it.
-                        exported.append(str(src))
-                logs[-1] = f"[{idx}/{total}] 완료: {artist_val} - {title_val} -> {slug}"
+                trim_note = ""
                 if trim_song:
                     metadata = json.loads(review.with_name("alignment.json").read_text(encoding="utf-8"))
-                    logs[-1] += f" · {metadata['song_trim_note']}"
+                    trim_note = f" · {metadata['song_trim_note']}"
+                slug, files = _export_batch_files(dest_dir, safe_slug(Path(video_path).stem), outputs)
+                exports = {"srt": str(dest_dir / f"{slug}.srt"), "ass": str(dest_dir / f"{slug}.ass"),
+                           "review": str(dest_dir / f"{slug}_timing-review.csv"),
+                           "mp4": str(dest_dir / f"{slug}_subtitled.mp4")}
+                set_result("완료", f" → {slug}{trim_note}", files, ass=ass_p, srt=srt_p, mp4=mp4_p, exports=exports)
             except Exception as exc:
-                logs[-1] = f"[{idx}/{total}] 오류: {artist_val} - {title_val} ({exc})"
-            yield "\n".join(logs), exported
+                set_result("실패", f" ({exc})")
+            yield update()
     finally:
         with _batch_jobs_lock:
             _active_batch_jobs.pop(request.session_hash, None)
 
 
-def run_studio_batch(request: gr.Request, *args):
+def run_studio_batch(request: gr.Request, rows, results, selected, *args, retry_selected=False, resume=False):
     *batch_args, trim_song = args
-    yield from _run_batch_subtitles(request, *batch_args, trim_song=trim_song)
+    yield from _run_batch_subtitles(request, rows, *batch_args, trim_song=trim_song,
+                                   previous_results=results, retry_index=selected if retry_selected else None,
+                                   resume=resume, persist=True)
+
+
+def retry_studio_batch(request: gr.Request, rows, results, selected, *args):
+    yield from run_studio_batch(request, rows, results, selected, *args, retry_selected=True)
+
+
+def resume_studio_batch(request: gr.Request, rows, results, selected, *args):
+    latest = _read_batch_workspace().get("results", {})
+    yield from run_studio_batch(request, rows, {**(results or {}), **latest}, selected, *args, resume=True)
+
+
+def open_batch_timing_review(selected, rows, results):
+    table = _batch_rows(rows)
+    if not 0 <= selected < len(table):
+        raise gr.Error("일괄 처리 표에서 완료된 영상을 선택하세요.")
+    video = table[selected][0]
+    result = (results or {}).get(video, {})
+    ass, srt = result.get("ass"), result.get("srt")
+    if not ass or not srt or not Path(ass).with_name("alignment.json").is_file():
+        raise gr.Error("선택한 영상에 검토할 자막 결과가 없습니다.")
+    metadata = json.loads(Path(ass).with_name("alignment.json").read_text(encoding="utf-8"))
+    mp4 = result.get("mp4") if metadata.get("mp4_timing_current", True) else None
+    display = _studio_result(ass, srt, mp4, f"일괄 자막 검토 · {Path(video).name}", video,
+                             exports=result.get("exports"), review_only=True)
+    display[-2]["batch_video"] = video
+    return (*display, gr.Tabs(selected="single"))
 
 
 def build_app() -> gr.Blocks:
@@ -8074,7 +8714,6 @@ def build_app() -> gr.Blocks:
         font_choices[0],
     )
     with gr.Blocks(title="Band Lyric Sync Tool") as demo:
-        frame_aspect = gr.State(DEFAULT_FRAME_ASPECT)
         gr.HTML(
             '<header class="studio-header">'
             '<div class="studio-header-left">'
@@ -8084,8 +8723,8 @@ def build_app() -> gr.Blocks:
             '<p class="studio-header-note">영상과 곡·아티스트만 넣으면 가사 조회부터 자막 생성까지 한 번에 처리됩니다</p>'
             '</header>'
         )
-        with gr.Tabs(elem_classes="studio-mode-tabs"):
-            with gr.Tab("단일 영상"):
+        with gr.Tabs(elem_classes="studio-mode-tabs") as workspace_tabs:
+            with gr.Tab("단일 영상", id="single") as single_tab:
                 with gr.Row(elem_classes="studio-layout"):
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
                         gr.Markdown("## 자막 작업", elem_classes="studio-heading")
@@ -8136,7 +8775,7 @@ def build_app() -> gr.Blocks:
                                 youtube_choices = gr.Dropdown(label="YouTube 원곡 후보", choices=[], visible=False, interactive=True)
                                 youtube_preview = gr.Markdown()
                                 youtube_status = gr.Textbox(label="원곡 검색 결과", interactive=False, max_lines=2)
-                                lrclib_autocomplete = gr.Button("LRCLIB 곡 정보 찾기", size="sm")
+                                lrclib_lookup = gr.Button("LRCLIB 곡 정보 찾기", size="sm")
                                 use_lrclib = gr.Checkbox(label="자막 생성 중 LRCLIB 시간 정보 검색", value=True)
                                 lookup_status = gr.Textbox(label="곡 정보 검색 결과", interactive=False)
                         trim_song = gr.Checkbox(label=SONG_TRIM_LABEL, value=False)
@@ -8167,70 +8806,101 @@ def build_app() -> gr.Blocks:
                         captions = gr.State([])
                         last_job_state = gr.State(None)
                         seek = gr.Number(visible=False)
+                        timing_selected = gr.State(0)
+                        with gr.Accordion("싱크 검토·수정", open=True):
+                            timing_cue = gr.Textbox(label="선택한 가사", interactive=False, lines=2)
+                            with gr.Row():
+                                timing_start = gr.Number(label="시작 (초)", precision=3)
+                                timing_end = gr.Number(label="종료 (초)", precision=3)
+                                timing_save = gr.Button("선택한 줄 시간 저장", size="sm")
+                            with gr.Row():
+                                timing_take_start = gr.Button("재생 위치를 시작으로", size="sm")
+                                timing_take_end = gr.Button("재생 위치를 종료로", size="sm")
+                            with gr.Row():
+                                timing_offset = gr.Number(label="전체 이동 (초)", value=0, precision=3)
+                                timing_shift = gr.Button("전체 자막 이동", size="sm")
+                            timing_burn = gr.Checkbox(label="수정한 자막으로 MP4도 다시 굽기", value=False)
 
-            with gr.Tab("일괄 처리"):
+            with gr.Tab("일괄 처리", id="batch") as batch_tab:
+                with gr.Group(elem_classes="studio-settings"):
+                    gr.Markdown("## 여러 영상 순차 자동 자막 생성", elem_classes="studio-heading")
+                    batch_videos = gr.File(
+                        label="공연 영상 여러 개 선택",
+                        file_count="multiple",
+                        file_types=["video"],
+                        type="filepath",
+                        height=132,
+                    )
+                    batch_search_all = gr.Button("모든 영상 가사·원곡 검색", size="sm")
+                    batch_table = gr.Dataframe(
+                        label="아티스트·곡 제목·언어는 셀을 더블 클릭해 편집 · 행을 클릭해 가사·원곡 확인",
+                        headers=["파일 경로", "아티스트", "곡 제목", "언어", "가사", "원곡", "상태"],
+                        datatype="str", type="array",
+                        interactive=True,
+                        static_columns=[0, 4, 5, 6],
+                        max_height=210,
+                        column_widths=[170, 115, 125, 65, 240, 240, 75],
+                        max_chars=85,
+                        value=[],
+                    )
                 with gr.Row(elem_classes="studio-layout"):
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
-                        gr.Markdown("## 여러 영상 순차 자동 자막 생성", elem_classes="studio-heading")
-                        batch_videos = gr.File(
-                            label="공연 영상 여러 개 선택",
-                            file_count="multiple",
-                            file_types=["video"],
-                            type="filepath",
-                            height=132,
-                        )
-                        batch_table = gr.Dataframe(
-                            label="곡 정보 (아티스트·곡 제목 입력 · 행을 클릭해 개별 설정)",
-                            headers=["파일 경로", "아티스트", "곡 제목", "언어"],
-                            datatype=["str", "str", "str", "str"],
-                            interactive=True,
-                            max_height=210,
-                            value=[],
-                        )
                         batch_sel_idx = gr.State(-1)
                         batch_overrides = gr.State({})
-                        with gr.Accordion("선택한 영상 개별 설정 (목록에서 행 클릭)", open=False):
-                            batch_selected_info = gr.Markdown("위 목록에서 영상을 클릭하면 해당 영상의 개별 설정을 편집할 수 있습니다.")
+                        batch_results = gr.State({})
+                        with gr.Group(visible=False) as bv_editor:
+                            batch_selected_info = gr.Markdown()
+                            bv_ov_custom = gr.Checkbox(label="이 영상만 고정 글자 개별 설정", value=False)
+                            bv_search = gr.Button("이 영상 가사·원곡 검색", size="sm")
+                            bv_source_status = gr.Textbox(label="검색 결과", lines=2, max_lines=4, interactive=False)
                             with gr.Row():
-                                bv_artist = gr.Textbox(label="아티스트", placeholder="아티스트")
-                                bv_title = gr.Textbox(label="곡 제목", placeholder="곡 제목")
+                                bv_lyrics_choice = gr.Dropdown(label="가사 후보", choices=[], interactive=True)
+                                bv_reference_choice = gr.Dropdown(label="원곡 후보", choices=[], interactive=True)
+                            bv_lyrics_preview = gr.Textbox(label="가사 미리보기", lines=3, max_lines=6, interactive=False)
+                            with gr.Accordion("가사 편집 / LRC 붙여넣기", open=False):
+                                bv_lyrics = gr.Textbox(label="적용할 가사 / LRC", lines=5, max_lines=14,
+                                                       placeholder="비워두면 자막 생성 시 자동 검색합니다.")
                             with gr.Row():
-                                bv_lang = gr.Dropdown(
-                                    label="보컬 언어",
-                                    choices=[("자동", "auto"), ("한국어", "ko"), ("영어", "en"), ("일본어", "ja")],
-                                    value="auto",
-                                )
-                                bv_ov_custom = gr.Checkbox(label="이 영상만 고정 글자 개별 설정", value=False)
-                            bv_lyrics = gr.Textbox(
-                                label="개별 가사 / LRC (비워두면 자동 조회)",
-                                lines=2,
-                                placeholder="이 영상에만 적용할 가사나 LRC가 있으면 입력하세요.",
-                            )
+                                bv_grouping = gr.Dropdown(label="가사 단위", value="Every non-empty line", choices=[
+                                    ("한 줄씩", "Every non-empty line"), ("빈 줄로 구분", "Blank-line blocks"),
+                                ])
+                                bv_sync_source = gr.Dropdown(label="블록의 원문 가사 줄", value="All lines", choices=[
+                                    ("첫 번째 줄", "Line 1"), ("두 번째 줄", "Line 2"), ("세 번째 줄", "Line 3"),
+                                    ("마지막 줄", "Last line"), ("전체", "All lines"),
+                                ])
+                            bv_reference_url = gr.Textbox(label="적용할 원곡 YouTube URL",
+                                                         placeholder="선택한 후보가 표시됩니다. URL을 직접 입력할 수도 있습니다.")
                             with gr.Column(visible=False) as bv_ov_box:
                                 bv_ov_enabled = gr.Checkbox(label="이 영상 고정 글자 표시", value=True)
                                 bv_ov_text1 = gr.Textbox(label="1줄 내용 (공연명/부제)")
                                 with gr.Row():
                                     bv_ov_font1 = gr.Dropdown(label="1줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
-                                    bv_ov_size1 = gr.Slider(label="1줄 크기", minimum=18, maximum=140, value=42, step=1)
+                                    bv_ov_size1 = gr.Slider(label="1줄 크기", minimum=18, maximum=140, value=DEFAULT_TITLE_SIZES[0], step=1)
                                 bv_ov_text2 = gr.Textbox(label="2줄 내용 (곡 제목 등)", value="{song_title}")
                                 with gr.Row():
                                     bv_ov_font2 = gr.Dropdown(label="2줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
-                                    bv_ov_size2 = gr.Slider(label="2줄 크기", minimum=18, maximum=140, value=84, step=1)
+                                    bv_ov_size2 = gr.Slider(label="2줄 크기", minimum=18, maximum=140, value=DEFAULT_TITLE_SIZES[1], step=1)
                                 bv_ov_text3 = gr.Textbox(label="3줄 내용 (아티스트 등)", value="{artist}")
                                 with gr.Row():
                                     bv_ov_font3 = gr.Dropdown(label="3줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
-                                    bv_ov_size3 = gr.Slider(label="3줄 크기", minimum=18, maximum=140, value=46, step=1)
+                                    bv_ov_size3 = gr.Slider(label="3줄 크기", minimum=18, maximum=140, value=DEFAULT_TITLE_SIZES[2], step=1)
+                            with gr.Row():
+                                bv_save = gr.Button("이 영상 변경 저장", size="sm", variant="primary")
+                                batch_retry = gr.Button("선택한 실패 영상만 재실행", size="sm")
+                                batch_timing_review = gr.Button("선택한 완료 영상 싱크 검토", size="sm")
+                            bv_save_status = gr.Markdown()
                         batch_trim_song = gr.Checkbox(label=SONG_TRIM_LABEL, value=False)
                         with gr.Row(elem_classes="studio-actions"):
                             batch_burn = gr.Checkbox(label="MP4 굽기", value=True, min_width=115, container=False)
                             batch_start = gr.Button("일괄 시작", variant="primary", elem_id="studio-generate")
+                            batch_resume = gr.Button("남은 영상 이어서 처리")
                             batch_stop = gr.Button("중단", elem_id="studio-stop")
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
                         gr.Markdown("## 일괄 처리 현황", elem_classes="studio-heading")
                         batch_status = gr.Textbox(label="진행 로그", lines=10, max_lines=14, interactive=False)
-                        batch_outputs = gr.File(label="생성된 파일", interactive=False, height=230)
+                        batch_outputs = gr.File(label="생성된 파일", file_count="multiple", interactive=False, height=230)
 
-            with gr.Tab("자막 스타일"):
+            with gr.Tab("자막 스타일", id="style") as style_tab:
                 with gr.Row(elem_classes="studio-layout"):
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
                         gr.Markdown("## 공통 자막 스타일 (단일·일괄 공통)", elem_classes="studio-heading")
@@ -8284,15 +8954,15 @@ def build_app() -> gr.Blocks:
                                 ov_text1 = gr.Textbox(label="1줄 내용", placeholder="비워두면 1줄 생략")
                                 with gr.Row():
                                     ov_font1 = gr.Dropdown(label="1줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
-                                    ov_size1 = gr.Slider(label="1줄 크기", minimum=18, maximum=140, value=42, step=1)
+                                    ov_size1 = gr.Slider(label="1줄 크기", minimum=18, maximum=140, value=DEFAULT_TITLE_SIZES[0], step=1)
                                 ov_text2 = gr.Textbox(label="2줄 내용", value="{song_title}", placeholder="{song_title} 또는 직접 입력")
                                 with gr.Row():
                                     ov_font2 = gr.Dropdown(label="2줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
-                                    ov_size2 = gr.Slider(label="2줄 크기", minimum=18, maximum=140, value=84, step=1)
+                                    ov_size2 = gr.Slider(label="2줄 크기", minimum=18, maximum=140, value=DEFAULT_TITLE_SIZES[1], step=1)
                                 ov_text3 = gr.Textbox(label="3줄 내용", value="{artist}", placeholder="{artist} 또는 직접 입력")
                                 with gr.Row():
                                     ov_font3 = gr.Dropdown(label="3줄 글꼴", value=default_font, allow_custom_value=True, choices=list(font_choices))
-                                    ov_size3 = gr.Slider(label="3줄 크기", minimum=18, maximum=140, value=46, step=1)
+                                    ov_size3 = gr.Slider(label="3줄 크기", minimum=18, maximum=140, value=DEFAULT_TITLE_SIZES[2], step=1)
                                 with gr.Row():
                                     ov_x = gr.Slider(label="가로 위치 (%)", minimum=0, maximum=100, value=50, step=0.5)
                                     ov_y = gr.Slider(label="세로 위치 (%)", minimum=0, maximum=100, value=14, step=0.5)
@@ -8303,41 +8973,30 @@ def build_app() -> gr.Blocks:
                                     ov_shadow_style = gr.Dropdown(
                                         label="그림자 스타일",
                                         choices=SHADOW_STYLE_CHOICES,
-                                        value="Drop shadow",
+                                        value="Soft halo",
                                     )
                                     ov_shadow_color = gr.ColorPicker(label="그림자 색상", value="#000000", min_width=120)
                                 with gr.Row():
-                                    ov_outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=2.0, step=0.5)
-                                    ov_shadow = gr.Slider(label="그림자 크기", minimum=0, maximum=16, value=2.0, step=0.5)
+                                    ov_outline = gr.Slider(label="테두리 두께", minimum=0, maximum=8, value=0.5, step=0.5)
+                                    ov_shadow = gr.Slider(label="그림자 크기", minimum=0, maximum=16, value=0.5, step=0.5)
                                 with gr.Row():
-                                    ov_blur = gr.Slider(label="그림자 번짐", minimum=0, maximum=15, value=4.0, step=0.5)
+                                    ov_blur = gr.Slider(label="그림자 번짐", minimum=0, maximum=15, value=0.5, step=0.5)
                                     ov_gap = gr.Slider(label="줄 간격", minimum=0, maximum=40, value=10, step=1)
                                 with gr.Row():
                                     ov_duration = gr.Slider(label="표시 시간 (초, 0=영상 전체)", minimum=0, maximum=60, value=0, step=1)
                                     ov_fade_ms = gr.Slider(label="페이드 시간 (ms)", minimum=0, maximum=1500, value=400, step=50)
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-result"):
                         gr.Markdown("## 스타일 미리보기", elem_classes="studio-heading")
-                        with gr.Group(elem_id="studio-style-stage-box"):
-                            style_frame = gr.Image(
-                                label="공연 영상 미리보기 프레임",
-                                interactive=False,
-                                buttons=[],
-                                show_label=False,
-                                container=False,
-                                elem_id="studio-style-frame",
-                                visible=False,
-                            )
-                            style_preview = gr.HTML(
-                                subtitle_style_preview(default_font, 48, "Bottom center", 70,
-                                                       "#FFFFFF", "#000000", 2.5, 2, "", shadow_blur=4.0),
-                                elem_id="studio-style-preview",
-                            )
+                        style_preview = gr.Image(
+                            label="스타일 미리보기", interactive=False, buttons=["fullscreen"],
+                            height=360, format="png", show_label=False, elem_id="studio-style-preview",
+                        )
                         with gr.Row(elem_classes="studio-actions"):
                             reapply_burn = gr.Checkbox(label="MP4 다시 굽기", value=True, min_width=120, container=False)
                             reapply_style_btn = gr.Button("현재 스타일로 다시 적용", variant="primary", min_width=160)
                         reapply_status = gr.Textbox(label="스타일 적용 상태", lines=1, interactive=False, visible=False)
 
-            with gr.Tab("정렬 · 저장 설정"):
+            with gr.Tab("정렬 · 저장 설정", id="settings") as settings_tab:
                 with gr.Row(elem_classes="studio-layout"):
                     with gr.Column(scale=1, min_width=360, elem_classes="studio-settings"):
                         gr.Markdown("## 공통 정렬 설정 (단일·일괄 공통)", elem_classes="studio-heading")
@@ -8375,7 +9034,7 @@ def build_app() -> gr.Blocks:
                             browse_dir_btn = gr.Button("폴더 선택", scale=1)
                         with gr.Row():
                             global_offset = gr.Slider(label="전체 시간 이동 (초)", minimum=-10, maximum=10, value=0, step=0.1)
-                            pre_roll = gr.Slider(label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.15, step=0.05)
+                            pre_roll = gr.Slider(label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.25, step=0.05)
                         timing_anchors = gr.Textbox(label="수동 기준점 (단일 영상)", lines=2, placeholder="1=23.4")
                         with gr.Row():
                             auto_fit_vocal_span = gr.Checkbox(label="기존 LRC 모드에서 보컬 길이 보정", value=True)
@@ -8422,16 +9081,18 @@ def build_app() -> gr.Blocks:
                 apply_studio_reference, inputs=[youtube_search_state, youtube_choices, artist, song_title],
                 outputs=[reference_youtube_url, youtube_status], queue=False,
             )
-            lrclib_autocomplete.click(
-                autocomplete_lrclib_fields,
+            lrclib_lookup.click(
+                lookup_lrclib_metadata,
                 inputs=[artist, song_title, reference_youtube_url],
-                outputs=[artist, song_title, lookup_status],
+                outputs=lookup_status,
             )
             overlay_cfg_inputs = [
                 ov_enabled, ov_x, ov_y, ov_gap, ov_primary, ov_border, ov_outline, ov_shadow, ov_blur,
                 ov_duration, ov_fade_ms, ov_text1, ov_font1, ov_size1, ov_text2, ov_font2, ov_size2,
                 ov_text3, ov_font3, ov_size3, ov_shadow_style, ov_shadow_color,
             ]
+            studio_result_outputs = [ass_file, srt_file, mp4_file, preview, status, captions, filter_mode, timeline,
+                                     original_lrc_file, review_csv_file, last_job_state, reference_choice]
             create.click(
                 create_subtitles_for_studio_with_overlay,
                 inputs=[
@@ -8442,8 +9103,7 @@ def build_app() -> gr.Blocks:
                     position_x, position_y, position_anchor, pre_roll, shadow_blur, fade_ms, fade_gap,
                     shadow_style, shadow_color, trim_song, *overlay_cfg_inputs,
                 ],
-                outputs=[ass_file, srt_file, mp4_file, preview, status, captions, filter_mode, timeline,
-                         original_lrc_file, review_csv_file, last_job_state, reference_choice],
+                outputs=studio_result_outputs,
                 show_progress="minimal",
             )
             reference_choice.input(
@@ -8451,27 +9111,21 @@ def build_app() -> gr.Blocks:
             )
             stop.click(stop_subtitle_job, queue=False, show_progress="hidden")
             filter_mode.input(timeline_rows, inputs=[captions, filter_mode], outputs=timeline, queue=False)
-            video.change(
-                style_preview_frame,
-                inputs=video,
-                outputs=[frame_aspect, style_frame],
-                show_progress="hidden",
-            )
             position.change(
                 lambda value: (gr.update(visible=value in ("Top center", "Bottom center")), gr.update(visible=value == "Custom")),
                 inputs=position, outputs=[margin_v, custom_position], queue=False, show_progress="hidden",
             )
             style_inputs = [
-                font, font_size, position, margin_v, primary_color, outline_color, outline, shadow, lyrics,
-                position_x, position_y, position_anchor, frame_aspect, shadow_blur,
-                ov_enabled, ov_x, ov_y, ov_gap, ov_primary, ov_border, ov_outline, ov_shadow, ov_blur,
-                ov_text1, ov_font1, ov_size1, ov_text2, ov_font2, ov_size2, ov_text3, ov_font3, ov_size3,
-                shadow_style, shadow_color, ov_shadow_style, ov_shadow_color, artist, song_title,
+                video, lyrics, lyric_grouping, sync_source, font, font_size, position, margin_v,
+                primary_color, outline_color, outline, shadow, position_x, position_y, position_anchor,
+                shadow_blur, shadow_style, shadow_color, artist, song_title, language, *overlay_cfg_inputs,
             ]
-            layout_inputs = [lyrics, frame_aspect, artist, song_title]
+            layout_inputs = [video, lyrics, artist, song_title]
+            demo.load(subtitle_style_preview, inputs=style_inputs, outputs=style_preview,
+                      queue=False, show_progress="hidden")
             gr.on(
                 triggers=[component.change for component in layout_inputs]
-                         + [component.input for component in style_inputs if component is not frame_aspect],
+                         + [component.input for component in style_inputs if component not in layout_inputs],
                 fn=subtitle_style_preview, inputs=style_inputs, outputs=style_preview,
                 queue=False, trigger_mode="always_last", show_progress="hidden",
             )
@@ -8487,32 +9141,55 @@ def build_app() -> gr.Blocks:
                 outputs=[ass_file, mp4_file, preview, status, reapply_status],
                 show_progress="minimal",
             )
-            timeline.select(selected_timestamp, inputs=[captions, filter_mode], outputs=seek, queue=False).then(
+            last_job_state.change(lambda _: (0, None, None, ""), inputs=last_job_state,
+                                  outputs=[timing_selected, timing_start, timing_end, timing_cue], queue=False)
+            timeline.select(
+                select_timing_cue, inputs=[captions, filter_mode, last_job_state],
+                outputs=[timing_selected, timing_start, timing_end, timing_cue, seek], queue=False,
+            ).then(
                 fn=None, inputs=seek, outputs=None, queue=False,
                 js="""(time) => {
                     const video = document.querySelector('#studio-preview video');
                     if (video && Number.isFinite(time) && time >= 0) video.currentTime = time;
                 }""",
             )
-            browse_dir_btn.click(
+            for button, time_field in ((timing_take_start, timing_start), (timing_take_end, timing_end)):
+                button.click(fn=None, inputs=time_field, outputs=time_field, queue=False, js="""(current) => {
+                    const player = document.querySelector('#studio-preview video');
+                    return player && Number.isFinite(player.currentTime) ? Number(player.currentTime.toFixed(3)) : current;
+                }""")
+            for button, whole_song in ((timing_save, False), (timing_shift, True)):
+                button.click(
+                    partial(save_timing_review, whole_song=whole_song),
+                    inputs=[last_job_state, timing_selected, timing_start, timing_end, timing_offset, timing_burn, filter_mode,
+                            batch_table, batch_results],
+                    outputs=[captions, timeline, timing_start, timing_end, ass_file, srt_file, review_csv_file,
+                             mp4_file, preview, status, batch_results, batch_outputs],
+                    show_progress="minimal", concurrency_id="batch-actions",
+                    api_name="shift_all_subtitles" if whole_song else "edit_subtitle_timing",
+                )
+            browse_folder = browse_dir_btn.click(
                 _browse_output_folder,
                 inputs=[batch_out_dir],
                 outputs=[batch_out_dir],
                 queue=False,
                 show_progress="hidden",
             )
-            batch_videos.change(
-                _populate_batch_rows,
-                inputs=[batch_videos],
-                outputs=[batch_table],
-                queue=False,
+            gr.on(
+                triggers=[batch_videos.upload, batch_videos.delete, batch_videos.clear],
+                fn=partial(_refresh_batch_files, persist=True),
+                inputs=[batch_videos, batch_table, batch_overrides, batch_results],
+                outputs=[batch_table, batch_overrides, batch_results, batch_sel_idx, bv_editor, batch_status, batch_outputs],
+                concurrency_id="batch-actions",
             )
+            bv_source_outputs = [bv_lyrics, bv_reference_url, bv_lyrics_choice, bv_reference_choice, bv_source_status]
             bv_editor_outputs = [
-                batch_sel_idx, batch_selected_info, bv_artist, bv_title, bv_lang, bv_lyrics,
-                bv_ov_custom, bv_ov_box, bv_ov_enabled,
+                batch_sel_idx, batch_selected_info, *bv_source_outputs, bv_grouping, bv_sync_source,
+                bv_editor, bv_ov_custom, bv_ov_box, bv_ov_enabled,
                 bv_ov_text1, bv_ov_font1, bv_ov_size1,
                 bv_ov_text2, bv_ov_font2, bv_ov_size2,
                 bv_ov_text3, bv_ov_font3, bv_ov_size3,
+                bv_save_status,
             ]
             batch_table.select(
                 _batch_select_video,
@@ -8523,32 +9200,83 @@ def build_app() -> gr.Blocks:
                 outputs=bv_editor_outputs,
                 queue=False,
             )
+            batch_table.input(
+                partial(_batch_edit_table, persist=True), inputs=[batch_table, batch_overrides, batch_results, batch_sel_idx],
+                outputs=[batch_table, *bv_source_outputs], concurrency_id="batch-actions", show_progress="hidden",
+                api_name="_batch_edit_table",
+            )
+            bv_lyrics.change(
+                lambda text: _studio_lyric_preview({"text": text or "", "timed": True}),
+                inputs=bv_lyrics, outputs=bv_lyrics_preview, queue=False, show_progress="hidden",
+            )
+            bv_ov_custom.input(lambda enabled: gr.update(visible=enabled), inputs=bv_ov_custom, outputs=bv_ov_box, queue=False)
+            for dropdown, field, reference in ((bv_lyrics_choice, bv_lyrics, False), (bv_reference_choice, bv_reference_url, True)):
+                dropdown.input(
+                    partial(_batch_choose_source, reference=reference),
+                    inputs=[batch_sel_idx, batch_table, batch_overrides, dropdown], outputs=field, queue=False,
+                )
             bv_override_inputs = [
-                bv_artist, bv_title, bv_lang, bv_lyrics, bv_ov_custom, bv_ov_enabled,
+                bv_lyrics, bv_ov_custom, bv_ov_enabled,
                 bv_ov_text1, bv_ov_font1, bv_ov_size1,
                 bv_ov_text2, bv_ov_font2, bv_ov_size2,
                 bv_ov_text3, bv_ov_font3, bv_ov_size3,
             ]
-            gr.on(
-                triggers=[component.input for component in bv_override_inputs],
-                fn=_batch_save_override,
-                inputs=[batch_sel_idx, batch_table, batch_overrides, *bv_override_inputs],
-                outputs=[batch_table, batch_overrides, bv_ov_box],
-                queue=False,
-                show_progress="hidden",
+            save_event = dict(
+                fn=partial(_batch_save_override, persist=True),
+                inputs=[batch_sel_idx, batch_table, batch_overrides, *bv_override_inputs, bv_reference_url,
+                        batch_results, bv_grouping, bv_sync_source],
+                outputs=[batch_table, batch_overrides, bv_ov_box, *bv_source_outputs, bv_save_status],
+                concurrency_id="batch-actions", show_progress="hidden",
             )
-            batch_start.click(
-                run_studio_batch,
-                inputs=[
-                    batch_table, alignment_mode, separate_first, model_size, asr_backend,
-                    batch_burn, pre_roll, batch_out_dir,
-                    font, font_size, position, margin_v, primary_color, outline_color, outline, shadow,
-                    position_x, position_y, position_anchor, shadow_blur, fade_ms, fade_gap,
-                    shadow_style, shadow_color, batch_overrides, *overlay_cfg_inputs, batch_trim_song,
-                ],
-                outputs=[batch_status, batch_outputs],
+            bv_save.click(**save_event, api_name="_batch_save_override")
+            for button, selected_only in ((batch_search_all, False), (bv_search, True)):
+                search_event = button.click(**save_event).success(
+                    partial(_batch_review_sources, selected_only=selected_only, persist=True),
+                    inputs=[batch_table, batch_overrides, batch_results, batch_sel_idx],
+                    outputs=[batch_table, batch_overrides], concurrency_id="batch-actions",
+                )
+                search_event.success(
+                    _batch_refresh_source_editor, inputs=[batch_sel_idx, batch_table, batch_overrides],
+                    outputs=bv_source_outputs, queue=False,
+                )
+            batch_inputs = [
+                batch_table, batch_results, batch_sel_idx, alignment_mode, separate_first, model_size, asr_backend,
+                batch_burn, pre_roll, batch_out_dir,
+                font, font_size, position, margin_v, primary_color, outline_color, outline, shadow,
+                position_x, position_y, position_anchor, shadow_blur, fade_ms, fade_gap,
+                shadow_style, shadow_color, batch_overrides, *overlay_cfg_inputs, batch_trim_song,
+            ]
+            batch_run_outputs = [batch_status, batch_outputs, batch_results, batch_table]
+            batch_start.click(**save_event).success(
+                run_studio_batch, inputs=batch_inputs, outputs=batch_run_outputs, concurrency_id="batch-actions",
+            )
+            batch_retry.click(**save_event).success(
+                retry_studio_batch, inputs=batch_inputs,
+                outputs=batch_run_outputs, concurrency_id="batch-actions",
+            )
+            batch_resume.click(**save_event).success(
+                resume_studio_batch, inputs=batch_inputs, outputs=batch_run_outputs, concurrency_id="batch-actions",
+            )
+            batch_timing_review.click(
+                open_batch_timing_review, inputs=[batch_sel_idx, batch_table, batch_results],
+                outputs=[*studio_result_outputs, workspace_tabs], show_progress="minimal",
             )
             batch_stop.click(stop_batch_job, queue=False, show_progress="hidden")
+            batch_settings = [component for component in batch_inputs[3:] if component is not batch_overrides]
+            browse_folder.success(_save_batch_settings, inputs=batch_settings, outputs=[],
+                                  concurrency_id="batch-actions", show_progress="hidden")
+            demo.load(
+                _load_studio_workspace, inputs=batch_settings,
+                outputs=[batch_videos, batch_table, batch_overrides, batch_results, batch_status, batch_outputs,
+                         *batch_settings, workspace_tabs],
+                show_progress="hidden",
+            )
+            for tab, tab_id in ((single_tab, "single"), (batch_tab, "batch"), (style_tab, "style"), (settings_tab, "settings")):
+                tab.select(partial(_remember_workspace_tab, tab_id), inputs=[], outputs=[], queue=False, show_progress="hidden")
+            gr.on(
+                triggers=[component.input for component in batch_settings], fn=_save_batch_settings,
+                inputs=batch_settings, outputs=[], concurrency_id="batch-actions", show_progress="hidden",
+            )
     return demo
 
 

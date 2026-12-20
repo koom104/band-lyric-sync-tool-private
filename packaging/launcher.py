@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import socket
@@ -14,28 +15,38 @@ APP_NAME = "Band Lyric Sync"
 DEFAULT_PORT = 7870
 
 
-def _is_band_lyric_sync_running(port: int) -> bool:
+def _is_band_lyric_sync_running(port: int, revision: str) -> bool:
     try:
         with urllib.request.urlopen(
             f"http://127.0.0.1:{port}/config",
             timeout=1.0,
         ) as response:
             payload = json.load(response)
-        return payload.get("title") == "Band Lyric Sync Tool"
+        return (
+            payload.get("title") == "Band Lyric Sync Tool"
+            and f"/* band-lyric-sync-revision:{revision} */" in (payload.get("css") or "")
+        )
     except Exception:
         return False
 
 
-def _available_port(preferred: int) -> int:
-    if _is_band_lyric_sync_running(preferred):
-        return preferred
+def _available_port(preferred: int, revision: str) -> tuple[int, bool]:
+    free = None
+    for port in range(preferred, min(preferred + 16, 65536)):
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                if _is_band_lyric_sync_running(port, revision):
+                    return port, True
+            else:
+                if free is None:
+                    free = int(probe.getsockname()[1])
+    if free is not None:
+        return free, False
     with socket.socket() as probe:
-        try:
-            probe.bind(("127.0.0.1", preferred))
-            return preferred
-        except OSError:
-            probe.bind(("127.0.0.1", 0))
-            return int(probe.getsockname()[1])
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1]), False
 
 
 def _show_error(message: str) -> None:
@@ -72,9 +83,10 @@ def main() -> None:
         os.environ.setdefault("BAND_LYRIC_SYNC_OPENVINO_PYTHON", str(openvino))
 
     open_browser = os.environ.get("BAND_LYRIC_SYNC_OPEN_BROWSER", "1") != "0"
-    port = _available_port(int(os.environ.get("BAND_LYRIC_SYNC_PORT", DEFAULT_PORT)))
+    revision = hashlib.sha256((app_root / "app.py").read_bytes()).hexdigest()
+    port, reused = _available_port(int(os.environ.get("BAND_LYRIC_SYNC_PORT", DEFAULT_PORT)), revision)
     url = f"http://127.0.0.1:{port}"
-    if _is_band_lyric_sync_running(port):
+    if reused:
         if open_browser:
             webbrowser.open(url)
         return

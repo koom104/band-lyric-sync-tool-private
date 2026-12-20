@@ -70,7 +70,13 @@ class AlignmentTests(unittest.TestCase):
             self.assertEqual([(row["lyric_index"], row["start"]) for row in unplaced], [(3, None)])
             review = app.timeline_rows([*(c.__dict__ for c in captions), *unplaced], "검토 필요")
             self.assertEqual(review[-1][:4], ["3", "", "", "three"])
-            self.assertEqual(app.selected_timestamp(unplaced, "검토 필요", SimpleNamespace(index=0)), -1)
+            selected, start, end, hint, seek = app.select_timing_cue(
+                [*(c.__dict__ for c in captions), *unplaced], "검토 필요", {"duration": 20},
+                SimpleNamespace(index=len(review) - 1),
+            )
+            self.assertEqual((selected, start, end), (3, None, None))
+            self.assertIn("예상 위치", hint)
+            self.assertGreater(seek, captions[-1].start)
             app.write_srt(captions, job / "review.srt")
             self.assertNotIn("three", (job / "review.srt").read_text(encoding="utf-8"))
 
@@ -338,17 +344,18 @@ class AlignmentTests(unittest.TestCase):
         self.assertTrue(all(cue.timing_source == "context-agreement" for cue in placed))
         self.assertEqual([row["lyric_index"] for row in missed], [4, 5])
 
-    def test_explicit_timing_review_remains_visible_in_subtitle_exports(self):
+    def test_explicit_timing_review_uses_regular_subtitle_style_and_appears_in_timeline(self):
         cue = app.CaptionLine(3, 5, "lyrics", review_reason="timing review", lyric_index=2)
         with tempfile.TemporaryDirectory() as tmp:
             srt_path, ass_path = (Path(tmp) / name for name in ("review.srt", "review.ass"))
             app.write_srt([cue], srt_path)
             app.write_ass([cue], ass_path, "Test", "Arial", 48, "Bottom center",
                           "#FFFFFF", "#000000", 2.5, 1, 70)
-            self.assertIn("[검토 02]", srt_path.read_text(encoding="utf-8"))
+            self.assertEqual(srt_path.read_text(encoding="utf-8"), "1\n00:00:03,000 --> 00:00:05,000\nlyrics\n")
             ass = ass_path.read_text(encoding="utf-8-sig")
-            self.assertIn("Style: Review,Arial,48,&H0065D8FF", ass)
-            self.assertIn(",Review,,0,0,0,,[검토 02]", ass)
+            self.assertNotIn("Style: Review,", ass)
+            self.assertIn(",Default,,0,0,0,,lyrics", ass)
+            self.assertEqual(app.timeline_rows([cue.__dict__], "검토 필요")[0][-1], "검토 · timing review")
 
     def test_cover_automatically_loads_verified_catalog_without_manual_lyrics(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -584,14 +591,6 @@ class AlignmentTests(unittest.TestCase):
         self.assertIn("Style: Default,Bahnschrift,48,", ass)
         self.assertIn(",7,28,28,70,1", ass)
         self.assertIn(r"{\pos(152.00,702.00)}Two lines\NTranslation", ass)
-
-    def test_style_preview_uses_the_same_custom_anchor(self):
-        preview = app.subtitle_style_preview(
-            "Bahnschrift", 48, "Custom", 70, "#FFFFFF", "#000000", 2.5, 1, "Test",
-            25, 65, "7", 9 / 16,
-        )
-        self.assertIn("--aspect:0.5625;--x:25.0%;--y:65.0%;--shift-x:0%;--shift-y:0%", preview)
-        self.assertIn("font-family:&quot;Bahnschrift&quot;", preview)
         self.assertEqual(app.subtitle_placement("Custom", 70, -10, 110, "12"), (2, 0, 100))
 
     def test_video_aspect_accounts_for_phone_rotation(self):
@@ -781,16 +780,116 @@ class AlignmentTests(unittest.TestCase):
                     srt.write_text(f"Video {index}", encoding="utf-8")
                     results.append((None, str(srt), None, "complete", ""))
             destination = root / "external"
+            args = (SimpleNamespace(session_hash="test-batch"), rows, app.COVER_MODE, False, "small",
+                    "faster-whisper", False, 0.25, str(destination), "Arial", 48, "Bottom center",
+                    70, "#FFFFFF", "#000000", 2, 1, 50, 90, "2")
             with patch.object(app, "_run_subtitle_worker", side_effect=results):
-                status, downloads = list(app._run_batch_subtitles(
-                    SimpleNamespace(session_hash="test-batch"), rows, app.COVER_MODE, False, "small",
-                    "faster-whisper", False, 0, str(destination), "Arial", 48, "Bottom center",
-                    70, "#FFFFFF", "#000000", 2, 1, 50, 90, "2",
-                ))[-1]
+                status, downloads, failed_run, review_table = list(app._run_batch_subtitles(*args))[-1]
             self.assertIn("[1/3] 실패", status)
             self.assertIn("[3/3] 완료", status)
+            self.assertEqual([row[-1] for row in review_table], ["실패", "완료", "완료"])
             self.assertEqual([Path(item).parent.name for item in downloads], ["1", "2"])
             self.assertEqual(sorted(path.name for path in destination.glob("*.srt")), ["same.srt", "same_2.srt"])
+            first_result = root / "0" / "result.srt"
+            first_result.write_text("Retried video", encoding="utf-8")
+            url = "https://www.youtube.com/watch?v=12345678901"
+            with patch.object(app, "_run_subtitle_worker", return_value=(None, str(first_result), None, "complete", "")) as worker:
+                _, downloads, retried, _ = list(app._run_batch_subtitles(
+                    *args, batch_overrides={rows[0][0]: {"reference_url": url, "lyrics": "수정 가사",
+                                                         "lyric_grouping": "Blank-line blocks", "sync_source": "Line 1"}},
+                    previous_results=failed_run, retry_index=0,
+                ))[-1]
+            worker.assert_called_once()
+            worker_args = worker.call_args.args[0]
+            self.assertEqual(worker_args[:6], (rows[0][0], None, url, "Band", "Song 0", "수정 가사"))
+            self.assertEqual(worker_args[6:8], ("Blank-line blocks", "Line 1"))
+            self.assertEqual(downloads, [str(first_result), *[result[1] for result in results[1:]]])
+            self.assertEqual(retried[rows[1][0]], failed_run[rows[1][0]])
+            self.assertEqual((destination / "same_3.srt").read_text(encoding="utf-8"), "Retried video")
+
+    def test_batch_workspace_restores_sources_and_resumes_only_pending_videos(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(app, "DATA_ROOT", Path(directory)):
+            root = Path(directory)
+            rows = []
+            for index in range(3):
+                video = root / f"song-{index}.mp4"
+                video.touch()
+                rows.append([str(video), "Band", f"Song {index}", "en"])
+            subtitle = root / "single.srt"
+            subtitle.write_text("finish", encoding="utf-8")
+            results = {rows[0][0]: {"status": "완료", "log": "completed", "files": [str(subtitle)]},
+                       rows[1][0]: {"status": "실패", "log": "failed"},
+                       rows[2][0]: {"status": "진행 중", "log": "started"}}
+            overrides = {rows[0][0]: {"lyrics": "saved", "reference_url": "saved-url", "source_query": ("Band", "Song 0")}}
+            app._save_batch_workspace(rows, overrides, results)
+            app._save_batch_settings("Cover vocal anchors", False)
+            videos, table, restored_overrides, restored, _, downloads, *settings = app._restore_batch_workspace(None, None)
+            self.assertEqual(videos, [row[0] for row in rows])
+            self.assertEqual(table[0][5], "saved-url")
+            self.assertEqual(restored_overrides[rows[0][0]]["lyrics"], "saved")
+            self.assertEqual([row[-1] for row in table], ["완료", "실패", "중단"])
+            self.assertEqual(downloads, [str(subtitle)])
+            self.assertEqual(settings, ["Cover vocal anchors", False])
+            with patch.object(app, "_run_subtitle_worker", return_value=(None, str(subtitle), None, "done", "")) as worker:
+                _, _, final, _ = list(app._run_batch_subtitles(
+                    SimpleNamespace(session_hash="resume"), rows, app.COVER_MODE, False, "small", "faster-whisper",
+                    False, 0, str(root / "exports"), "Arial", 48, "Bottom center", 70, "#FFFFFF", "#000000",
+                    2, 1, 50, 90, "2", batch_overrides=restored_overrides, previous_results=restored,
+                    resume=True, persist=True,
+                ))[-1]
+            worker.assert_called_once()
+            self.assertEqual(worker.call_args.args[0][0], rows[2][0])
+            self.assertEqual(final[rows[0][0]], results[rows[0][0]])
+            self.assertEqual(app._read_batch_workspace()["results"][rows[2][0]]["status"], "완료")
+
+    def test_timing_review_places_missing_lyrics_and_updates_exports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            export = job / "export"
+            export.mkdir()
+            ass, srt, video = (job / name for name in ("video.ass", "video.srt", "video.mp4"))
+            style = dict(title="Review", font="Arial", font_size=42, position="Bottom center",
+                         primary_color="#FFFFFF", outline_color="#000000", outline=1, shadow=1, margin_v=60)
+            cues = [app.CaptionLine(1, 3, "first", lyric_index=1), app.CaptionLine(6, 8, "last", lyric_index=3)]
+            missing = {"start": None, "end": None, "text": "missing", "lyric_index": 2, "review_reason": "찾지 못함"}
+            metadata = {"captions": [cue.__dict__ for cue in cues], "unplaced_review": [missing], "ass_style": style}
+            app._atomic_json(job / "alignment.json", metadata)
+            job_state = {"job_dir": str(job), "video_path": str(video), "ass_path": str(ass), "srt_path": str(srt),
+                         "duration": 10, "exports": {"srt": str(export / "video.srt"), "ass": str(export / "video.ass")}}
+            result = app.save_timing_review(job_state, 2, 2.75, 6.25, 0, False, "검토 필요", [], {})
+            self.assertEqual(result[1], [])
+            self.assertEqual([(row["start"], row["end"]) for row in result[0]], [(1, 2.75), (2.75, 6.25), (6.25, 8)])
+            self.assertIn("00:00:02,750 --> 00:00:06,250", srt.read_text(encoding="utf-8-sig"))
+            self.assertEqual((export / "video.ass").read_bytes(), ass.read_bytes())
+            shifted = app.save_timing_review(job_state, 2, None, None, -0.2, False, "전체", [], {}, whole_song=True)
+            self.assertAlmostEqual(shifted[0][1]["start"], 2.55)
+            self.assertIn("00:00:02,550", (export / "video.srt").read_text(encoding="utf-8-sig"))
+            bounded, _, _ = app._retime_captions([app.CaptionLine(0, 4, "full", lyric_index=1).__dict__],
+                                                  4, 0, None, None, 0.25)
+            self.assertEqual((bounded[0].start, bounded[0].end), (0.25, 4))
+
+    def test_batch_source_review_keeps_manual_edits_and_filters_restricted_references(self):
+        def search_lyrics(artist, title):
+            return {"candidates": [{"text": f"[00:10.00] {title}", "label": f"{title} LRC"},
+                                   {"text": f"{title} alternate", "label": f"{title} 일반 가사"}]}, {}, "", {}, "가사 후보 2개"
+
+        def search_references(artist, title):
+            return ({"restrictions": {"blocked": "Premium", title: ""}},
+                    {"choices": [("제한", "blocked"), (f"{title} 원곡", title)]}, "", {}, "원곡 검색 완료")
+
+        rows = [["a.mp4", "밴드", "첫 곡", "ko"], ["b.mp4", "밴드", "둘째 곡", "ko"]]
+        overrides = {"b.mp4": {"lyrics": "직접 고친 가사", "reference_url": "manual"}}
+        with (
+            patch.object(app, "search_studio_lyrics", side_effect=search_lyrics),
+            patch.object(app, "search_studio_references", side_effect=search_references),
+        ):
+            table, reviewed = app._batch_review_sources(rows, overrides, {}, -1)
+        self.assertEqual(table[0][4:6], ["첫 곡 LRC", "첫 곡 원곡"])
+        self.assertEqual(table[1][4:6], ["직접 입력", "manual"])
+        self.assertEqual(reviewed["a.mp4"]["reference_candidates"], [("첫 곡 원곡", "첫 곡")])
+        self.assertEqual(app._batch_choose_source(0, table, reviewed, "1"), "첫 곡 alternate")
+        self.assertEqual(app._batch_choose_source(1, table, reviewed, "1"), "둘째 곡 alternate")
+        self.assertEqual(reviewed["b.mp4"]["lyrics"], "직접 고친 가사")
 
     def test_cover_lrc_reaches_vocal_alignment_through_the_export_entry_point(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -850,23 +949,22 @@ class AlignmentTests(unittest.TestCase):
             review = json.loads((job / "unplaced_reference_lyrics.json").read_text(encoding="utf-8"))
             self.assertEqual([cue["lyric_index"] for cue in review], [2])
 
-    def test_lrclib_autocomplete_retries_with_catalog_names(self):
+    def test_lrclib_lookup_retries_with_catalog_names(self):
         records = [{"artistName": "アスター", "trackName": "青い風", "duration": 200,
                     "syncedLyrics": "[00:05.00] テスト"}]
         with (
             patch.object(app, "_lyric_metadata_pairs", return_value=[("アスター", "青い風")]),
             patch.object(app, "search_lrclib_candidates", side_effect=[([], "no candidates"), (records, "")]) as search,
         ):
-            name, title, status = app.autocomplete_lrclib_fields("아스터", "푸른 바람", "")
-        self.assertEqual((name, title), ("アスター", "青い風"))
+            status = app.lookup_lrclib_metadata("아스터", "푸른 바람", "")
+        self.assertIn('"アスター - 青い風"', status)
         self.assertIn("음악 카탈로그", status)
         self.assertEqual([call.args for call in search.call_args_list], [("아스터", "푸른 바람"), ("アスター", "青い風")])
 
-    def test_lrclib_autocomplete_accepts_blank_web_fields(self):
+    def test_lrclib_lookup_accepts_blank_web_fields(self):
         with patch.object(app, "_lrclib_request") as request:
-            artist, title, status = app.autocomplete_lrclib_fields(None, None, None)
+            status = app.lookup_lrclib_metadata(None, None, None)
 
-        self.assertEqual((artist, title), ("", ""))
         self.assertIn("song title is empty", status)
         request.assert_not_called()
 
@@ -1529,6 +1627,56 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual([(cue.lyric_index, cue.start) for cue in placed], [(1, 10), (2, 13), (3, 17)])
         self.assertEqual([row["lyric_index"] for row in unplaced], [4, 5])
 
+    def test_untimed_cover_exports_low_evidence_lines_with_and_without_anchors(self):
+        blocks = [app.LyricBlock(text, text) for text in ("first phrase", "middle phrase", "last phrase")]
+        estimates = [app.CaptionLine(start, start + 1.6, block.text, 0.3, block.sync_text)
+                     for start, block in zip((3.0, 6.0, 9.0), blocks)]
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            for confirmed in (False, True):
+                reports = [{"issues": [] if confirmed and i != 1 else ["low word evidence"]} for i in range(3)]
+                with (
+                    patch.object(app, "_estimate_untimed_alignment", return_value=(estimates, reports, "CPU")),
+                    patch.object(app, "_separated_vocal_regions", return_value=[(3.0, 11.0)]),
+                ):
+                    result, status = app.align_cover_from_untimed_lyrics(
+                        blocks, Path("vocals.wav"), job, 20.0, "small", "en", fill_unplaced=True,
+                    )
+                self.assertEqual([cue.lyric_index for cue in result], [1, 2, 3])
+                self.assertEqual(result[1].timing_source, "interpolated")
+                self.assertIn(f"예상 시각 {1 if confirmed else 3}줄", status)
+                self.assertFalse((job / "unplaced_reference_lyrics.json").exists())
+                if confirmed:
+                    self.assertEqual([cue.start for cue in result], [3.0, 6.0, 9.0])
+
+    def test_cover_sync_uses_japanese_in_multilingual_blocks_without_changing_display_text(self):
+        text = "桜が咲く\n사쿠라가 사쿠\n벚꽃이 핀다\n\n雨が降る\n아메가 후루\n風が吹く\n바람이 분다"
+        blocks = app.split_lyric_blocks(text, "Blank-line blocks", "All lines")
+        originals = app._cover_sync_blocks(blocks, "auto", "All lines")
+        self.assertEqual([block.text for block in originals], [block.text for block in blocks])
+        self.assertEqual([block.sync_text for block in originals], ["桜が咲く", "雨が降る 風が吹く"])
+        self.assertEqual(app.infer_lyric_language(originals, "auto"), "ja")
+        selected = app.split_lyric_blocks(text, "Blank-line blocks", "Line 2")
+        self.assertEqual(app._cover_sync_blocks(selected, "auto", "Line 2"), selected)
+
+    def test_rechecks_long_sequential_estimates_and_only_moves_the_uncertain_run(self):
+        cues = [app.CaptionLine(start, start + 1.5, str(index), timing_source=source, lyric_index=index)
+                for index, (start, source) in enumerate([(10, "vocal"), (18, "interpolated"), (21, "interpolated"),
+                                                         (24, "interpolated"), (33, "vocal")], 1)]
+
+        def compare(first, stop, windows):
+            self.assertEqual((first, stop), (1, 4))
+            self.assertEqual(windows[0], (11.5, 33))
+            return ([app.CaptionLine(0, 0, "2"), app.CaptionLine(24, 26, "3", 0.8), app.CaptionLine(28, 30, "4", 0.8)],
+                    [{"issues": ["invalid timing"]}, {"issues": []}, {"issues": []}])
+
+        refined, recovered = app._refine_estimated_cover_gaps(cues, 40, [(19, 33)], compare)
+        self.assertEqual(recovered, 2)
+        self.assertEqual([cue.start for cue in refined], [10, 20, 24, 28, 33])
+        self.assertEqual([cue.timing_source for cue in refined],
+                         ["vocal", "interpolated", "context-vocal", "context-vocal", "vocal"])
+        self.assertTrue(refined[1].review_reason)
+
     def test_automatic_reference_reuses_aligned_audio_without_searching_youtube(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1770,7 +1918,9 @@ class AlignmentTests(unittest.TestCase):
         ]
         shifted = app.apply_subtitle_preroll(cues, 0.20)
         self.assertAlmostEqual(shifted[0].start, 9.80)
-        self.assertAlmostEqual(shifted[1].start, 12.0)
+        self.assertAlmostEqual(shifted[1].start, 11.85)
+        self.assertAlmostEqual(shifted[0].end, shifted[1].start)
+        self.assertEqual(shifted[1].end, cues[1].end)
 
     def test_populate_batch_rows_and_build_app_clean(self):
         rows = app._populate_batch_rows(["C:/videos/공원 - 곰팡이.mp4", "C:/videos/무희.mp4"])
@@ -1780,6 +1930,14 @@ class AlignmentTests(unittest.TestCase):
         ])
         demo = app.build_app()
         self.assertIsNotNone(demo)
+        config = demo.get_config_file()
+        component_labels = {component["id"]: component["props"].get("label") for component in config["components"]}
+        lookup = next(event for event in config["dependencies"] if event["api_name"] == "lookup_lrclib_metadata")
+        self.assertEqual([component_labels[output] for output in lookup["outputs"]], ["곡 정보 검색 결과"])
+        table_edit = next(event for event in config["dependencies"] if event["api_name"] == "_batch_edit_table")
+        batch_table = next(component["props"] for component in config["components"] if component["id"] == table_edit["inputs"][0])
+        self.assertTrue(batch_table["interactive"])
+        self.assertEqual(batch_table["static_columns"], [0, 4, 5, 6])
 
     def test_write_ass_blur_gap_fade_and_multi_font_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1811,24 +1969,63 @@ class AlignmentTests(unittest.TestCase):
             self.assertIn(r"\fnGulim\fs46}{\blur4}{\fad(400,400)}이준형", content)
             self.assertIn("0:03:00.00,Overlay", content)
 
-    def test_style_preview_and_batch_per_video_override(self):
-        html_out = app.subtitle_style_preview(
-            "Malgun Gothic", 48, "Bottom center", 70, "#FFFFFF", "#000000",
-            2.5, 4.0, "[ar:아티스트]\n[00:01.00]\n[00:02.00] 첫 소절\n[00:04.00] 둘째 줄",
-            shadow_blur=5.0, ov_enabled=True, song_title="테스트 곡",
-            ov_text1="안단테", ov_font1="Malgun Gothic", ov_size1=40,
-            ov_text2="{song_title}", ov_font2="Batang", ov_size2=80,
-        )
-        self.assertIn("rgba(0,0,0,0.55)", html_out)
-        self.assertIn("subtitle-overlay-block", html_out)
-        self.assertIn("Batang", html_out)
-        self.assertIn("테스트 곡", html_out)
-        self.assertIn("첫 소절", html_out)
-        self.assertNotIn("둘째 줄", html_out)
+    def test_japanese_subtitle_font_preserves_translation_and_latin_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ass_path = Path(tmp) / "mixed.ass"
+            cues = [
+                app.CaptionLine(1, 3, "桜が咲く Spring\n봄이 오네"),
+                app.CaptionLine(4, 6, "余韻"),
+                app.CaptionLine(7, 9, "한국어(漢字)"),
+            ]
+            overlay = {"enabled": True, "lines": [{"text": "밤 桜が咲く Live", "font": "Batang"}]}
+            app.write_ass(cues, ass_path, "Test", "NanumBarunGothicOTF", 48, "Bottom center",
+                          "#FFFFFF", "#000000", 2, 1, 70, overlay_config=overlay)
+            content = ass_path.read_text(encoding="utf-8-sig")
+            self.assertIn("Style: Default,NanumBarunGothicOTF,", content)
+            self.assertIn(r"{\fnPretendard JP}桜が咲く{\fn} Spring\N봄이 오네", content)
+            self.assertIn(r"{\fnPretendard JP}余韻{\fn}", content)
+            self.assertIn(",,한국어(漢字)", content)
+            self.assertIn(r"밤 {\fnPretendard JP}桜が咲く{\fnBatang} Live", content)
 
-        rows = [["C:/v/a.mp4", "이준형", "꽃밭", "auto"]]
-        table, overrides, box_upd = app._batch_save_override(
-            0, rows, {}, "이준형", "꽃밭(수정)", "ko", "커스텀 가사",
+        self.assertEqual(app._ass_subtitle_text("余韻", japanese_context=False), "余韻")
+
+    def test_preview_renders_the_first_lyric_block_and_title_with_the_ass_filter(self):
+        from PIL import Image
+
+        rendered_ass = []
+
+        def render_frame(command):
+            output = Path(command[-1])
+            subtitles = output.with_suffix(".ass")
+            self.assertIn(app._subtitle_filter(subtitles), command)
+            rendered_ass.append(subtitles.read_text(encoding="utf-8-sig"))
+            Image.new("RGB", (16, 9)).save(output)
+
+        overlay = [
+            True, 50, 14, 10, "#FFFFFF", "#000000", 2, 2, 4, 2, 900,
+            "{song_title}", "Batang", 80, "", "", 30, "", "", 30, "Drop shadow", "#000000",
+        ]
+        with patch.object(app, "run", side_effect=render_frame):
+            result = app.subtitle_style_preview(
+                None, "[ar:아티스트]\n[00:02.00] 桜が咲く\n벚꽃이 핀다\n[00:04.00] 둘째 줄",
+                "Blank-line blocks", "Line 1", "Bahnschrift", 48, "Custom", 70,
+                "#FFFFFF", "#000000", 2.5, 4, 25, 65, "7", 5, "Soft halo", "#000000",
+                "아티스트", "테스트 곡", "ja", *overlay,
+            )
+        self.assertEqual(result.size, (16, 9))
+        ass = rendered_ass[0]
+        self.assertIn("Style: Default,Bahnschrift,48,", ass)
+        self.assertIn(r"{\pos(480.00,702.00)}{\blur5}", ass)
+        self.assertIn(r"{\fnPretendard JP}桜が咲く{\fn}\N벚꽃이 핀다", ass)
+        self.assertIn(r"\fnBatang\fs80}", ass)
+        self.assertIn("테스트 곡", ass)
+        self.assertNotIn("둘째 줄", ass)
+        self.assertNotIn(r"\fad", ass)
+
+    def test_batch_per_video_override(self):
+        rows = [["C:/v/a.mp4", "이준형", "꽃밭(수정)", "한국어"]]
+        table, overrides, box_upd, *_ = app._batch_save_override(
+            0, rows, {}, "커스텀 가사",
             True, True, "공연", "Malgun Gothic", 40, "{song_title}", "Batang", 80, "{artist}", "Gulim", 44,
         )
         self.assertEqual(table[0][2], "꽃밭(수정)")
@@ -1837,7 +2034,25 @@ class AlignmentTests(unittest.TestCase):
         self.assertTrue(overrides["C:/v/a.mp4"]["ov_custom"])
         self.assertTrue(box_upd["visible"])
 
-    def test_shadow_styles_ass_and_preview(self):
+    def test_batch_inline_song_edit_clears_old_search_choices_before_saving(self):
+        path = "C:/v/a.mp4"
+        url = "https://www.youtube.com/watch?v=12345678901"
+        overrides = {path: {"source_query": ("밴드", "이전 곡"), "source_status": "검색 완료",
+                            "lyrics": "이전 가사", "lyric_candidates": [{"text": "이전 가사", "label": "이전 후보"}],
+                            "reference_url": url, "reference_candidates": [("원곡 후보", url)]}}
+        edited = [[path, "밴드", "다른 곡 ", "영어", "이전 후보", "원곡 후보", "실패"]]
+        table, lyrics, reference, *_ = app._batch_edit_table(edited, overrides, {path: {"status": "실패"}}, 0)
+        self.assertEqual(table[0][1:], ["밴드", "다른 곡", "en", "미검색 · 자동 시도", "미검색 · 자동 시도", "실패"])
+        self.assertEqual((lyrics, reference), ("", ""))
+        saved, sources, *_ = app._batch_save_override(
+            0, table, overrides, "이전 가사", False, True, "", "Arial", 42,
+            "{song_title}", "Arial", 84, "{artist}", "Arial", 46, url,
+        )
+        self.assertEqual(saved[0][2], "다른 곡")
+        self.assertFalse(sources[path].get("lyrics"))
+        self.assertFalse(sources[path].get("reference_url"))
+
+    def test_shadow_styles_ass(self):
         cues = [app.CaptionLine(1.0, 3.0, "테스트")]
         with tempfile.TemporaryDirectory() as tmp:
             for key, marker in (
@@ -1854,11 +2069,6 @@ class AlignmentTests(unittest.TestCase):
                     outline=2.0, shadow=3.0, margin_v=70, shadow_style=key, shadow_color="#8000FF",
                 )
                 self.assertIn(marker, p.read_text(encoding="utf-8-sig"))
-                prev = app.subtitle_style_preview(
-                    "Malgun Gothic", 48, "Bottom center", 70, "#FFFFFF", "#000000",
-                    2.0, 3.0, "테스트", shadow_style=key, shadow_color="#8000FF",
-                )
-                self.assertIn("rgba(128,0,255", prev)
 
     def test_auto_fetched_plain_lyrics_splits_lines_even_under_blank_line_grouping(self):
         plain = "첫 번째 줄 가사입니다\n두 번째 줄 가사입니다\n세 번째 줄 가사입니다\n네 번째 줄 가사입니다"
@@ -1893,14 +2103,14 @@ class AlignmentTests(unittest.TestCase):
         self.assertIn("Melon 가사", note)
 
     def test_skipped_or_failed_trim_still_burns_at_original_times(self):
-        for bounds in ((0.0, 20.0), (3.0, 16.0)):
-            with self.subTest(bounds=bounds), tempfile.TemporaryDirectory() as tmp:
+        for song_start in (2.0, 6.0):
+            with self.subTest(song_start=song_start), tempfile.TemporaryDirectory() as tmp:
                 job = Path(tmp)
                 video = job / "input.mp4"
                 with (
                     patch.object(app, "ffprobe_duration", return_value=20.0),
                     patch.object(app, "make_job_dir", return_value=job),
-                    patch.object(app, "_song_trim_bounds", return_value=bounds),
+                    patch.object(app, "_performance_song_start", return_value=song_start),
                     patch.object(app, "_trim_video", side_effect=RuntimeError("encoder unavailable")) as trim,
                     patch.object(app, "subtitle_frame_aspect", return_value=16 / 9),
                     patch.object(app, "burn_subtitles", return_value="test") as burn,
@@ -1913,23 +2123,36 @@ class AlignmentTests(unittest.TestCase):
                         trim_song=True,
                     )
                 self.assertTrue(mp4, note)
-                self.assertEqual(trim.called, bounds[0] > 0)
+                self.assertEqual(trim.called, song_start > 3)
                 burn.assert_called_once_with(video, Path(ass), Path(mp4))
                 self.assertIn("00:00:08,000", Path(srt).read_text(encoding="utf-8"))
                 self.assertIn("곡 앞뒤 자르기 생략", note)
 
-    def test_song_trim_uses_four_seconds_before_and_seven_seconds_after(self):
-        video = Path("input.mp4")
+    def test_song_trim_keeps_three_seconds_before_and_the_original_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp)
-            for edges, expected in (
-                ((8.0, 11.0), (4.0, 26.0)),
-                ((3.0, 11.0), (0.0, 26.0)),
-                ((8.0, 6.0), (4.0, 30.0)),
-                ((4.0, 7.0), (0.0, 30.0)),
+            video = job / "input.mp4"
+            with (
+                patch.object(app, "ffprobe_duration", return_value=30.0),
+                patch.object(app, "make_job_dir", return_value=job),
+                patch.object(app, "_performance_song_start", return_value=8.0),
+                patch.object(app, "_trim_video") as trim,
+                patch.object(app, "subtitle_frame_aspect", return_value=16 / 9),
             ):
-                with self.subTest(edges=edges), patch.object(app, "_quiet_video_edges", return_value=edges):
-                    self.assertEqual(app._song_trim_bounds(video, job, 30.0, []), expected)
+                _, srt, _, note, _ = app.create_subtitles(
+                    str(video), None, "", "Artist", "Song", "[00:09.00] First line",
+                    "Every non-empty line", "All lines", "Even spacing", 0, "",
+                    False, False, "Piecewise anchors", "Malgun Gothic", 48, "Bottom center",
+                    70, "#FFFFFF", "#000000", 2, 1, "medium", "en", False, False,
+                    trim_song=True,
+                )
+            self.assertTrue(srt, note)
+            trim.assert_called_once_with(video, job / "Artist_Song_trimmed.mp4", 5.0, 30.0)
+            metadata = json.loads((job / "alignment.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["duration"], 25.0)
+            self.assertEqual(metadata["song_start"], 3.0)
+            self.assertEqual(metadata["title_start"], 0.0)
+            self.assertIn("00:00:04,000", Path(srt).read_text(encoding="utf-8"))
 
     def test_reference_entry_uses_earliest_audible_part_in_the_full_mix(self):
         import numpy as np
@@ -1952,10 +2175,30 @@ class AlignmentTests(unittest.TestCase):
                 "performance_song_start_seconds": 13,
                 "performance_lead_out_seconds": 8,
             }), encoding="utf-8")
-            with patch.object(app, "_quiet_video_edges", return_value=(10, 0)):
-                self.assertEqual(app._performance_edge_lengths(Path("clip.mp4"), job, 30), (10, 8))
-            with patch.object(app, "_quiet_video_edges", return_value=(2, 0)):
-                self.assertEqual(app._performance_edge_lengths(Path("clip.mp4"), job, 30), (13, 8))
+            with patch.object(app, "_quiet_video_start", return_value=10):
+                self.assertEqual(app._performance_song_start(Path("clip.mp4"), job, 30), 10)
+            with patch.object(app, "_quiet_video_start", return_value=2):
+                self.assertEqual(app._performance_song_start(Path("clip.mp4"), job, 30), 13)
+
+    def test_sustained_music_entry_after_noise_reuses_an_earlier_pickup(self):
+        backing = app.np.r_[app.np.full(250, -48), app.np.full(350, -18)]
+        backing[90:106] = -16  # A crowd bump is too brief to be a song start.
+        mix = backing.copy()
+        mix[230:250] = -28
+        with patch.object(app, "_wav_frame_levels", side_effect=[backing, mix]):
+            self.assertAlmostEqual(app._sustained_music_entry(Path("backing.wav"), Path("mix.wav")), 23, delta=0.3)
+        with patch.object(app, "_wav_frame_levels", return_value=app.np.full(600, -18)):
+            self.assertEqual(app._sustained_music_entry(Path("already-playing.wav")), 0)
+
+    @unittest.skipUnless(app.os.name == "nt", "Windows native folder picker")
+    def test_windows_output_picker_uses_winforms_without_tkinter(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(app.subprocess, "check_output", return_value=directory + "\n") as pick:
+            self.assertEqual(app._browse_output_folder(directory), directory)
+        command = pick.call_args.args[0]
+        self.assertIn("-STA", command)
+        script = app.base64.b64decode(command[-1]).decode("utf-16-le")
+        self.assertIn("FolderBrowserDialog", script)
+        self.assertEqual(pick.call_args.kwargs["env"]["BAND_LYRIC_SYNC_PICKER_PATH"], directory)
 
     def test_melon_recovers_unambiguous_long_cover_title_with_a_misplaced_word(self):
         entered = "저물어가는 하늘 아래 너 우리가 걸어가던"

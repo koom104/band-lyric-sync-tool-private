@@ -1,7 +1,7 @@
 #define AppName "Band Lyric Sync"
 #define AppPublisher "koom104"
 #ifndef AppVersion
-  #define AppVersion "0.6.2"
+  #define AppVersion "0.6.3"
 #endif
 #ifndef SourceRoot
   #define SourceRoot "..\build\BandLyricSync-portable"
@@ -49,6 +49,7 @@ Source: "{#PayloadArchive}"; DestDir: "{tmp}"; DestName: "band-lyric-sync.zip"; 
 Source: "{tmp}\band-lyric-sync.zip"; DestDir: "{app}"; ExternalSize: {#PayloadSize}; Flags: external extractarchive ignoreversion recursesubdirs createallsubdirs
 #ifdef AppOverlay
 Source: "{#AppOverlay}\app.py"; DestDir: "{app}\app"; Flags: ignoreversion
+Source: "{#AppOverlay}\launcher.py"; DestDir: "{app}\app"; Flags: ignoreversion
 Source: "{#AppOverlay}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#AppOverlay}\DISTRIBUTION.txt"; DestDir: "{app}"; Flags: ignoreversion
 #endif

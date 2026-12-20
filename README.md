@@ -4,7 +4,7 @@
 
 ## Windows 설치
 
-Windows 10/11 x64에서 릴리즈의 `BandLyricSync-Setup-0.6.2-win64.exe`와 같은 버전의 `.bin` 파일을 모두 같은 폴더에 받은 뒤 EXE를 실행합니다. 설치 후 시작 메뉴에서 **Band Lyric Sync**를 엽니다. 통합 설치 파일에는 글꼴, Python, FFmpeg와 GPU 런타임이 포함되어 있습니다. 기본 브라우저에서 열리지만 서버와 영상 처리는 이 PC에서 실행됩니다.
+Windows 10/11 x64에서 릴리즈의 `BandLyricSync-Setup-0.6.3-win64.exe`와 같은 버전의 `.bin` 파일을 모두 같은 폴더에 받은 뒤 EXE를 실행합니다. 설치 후 시작 메뉴에서 **Band Lyric Sync**를 엽니다. 통합 설치 파일에는 글꼴, Python, FFmpeg와 GPU 런타임이 포함되어 있습니다. 기본 브라우저에서 열리며 서버와 영상 처리는 이 PC에서 실행됩니다.
 
 - Whisper와 Demucs 모델은 처음 사용할 때 인터넷에서 자동으로 다운로드됩니다. LRCLIB 및 YouTube 조회에도 인터넷이 필요합니다.
 - 지원되는 NVIDIA GPU의 CUDA와 Intel Arc의 OpenVINO, Quick Sync를 사용할 수 있습니다. GPU 가속에는 호환 드라이버가 필요합니다. Intel Arc용 Demucs 가속은 별도 소스 설정이며, 설치본에서는 Intel PC의 보컬 분리에 CPU를 사용합니다.
@@ -29,10 +29,10 @@ cd band-lyric-sync-tool
 개발 환경에서 설치본과 portable 압축 파일을 만들려면:
 
 ```powershell
-.\build-release.ps1 -Version 0.6.2 -SkipArchive -CompilerPath 'C:\Path\To\ISCC.exe'
+.\build-release.ps1 -Version 0.6.3 -SkipArchive -CompilerPath 'C:\Path\To\ISCC.exe'
 ```
 
-- 설치 파일은 `release/BandLyricSync-Setup-0.6.2-win64.exe`와 같은 이름으로 시작하는 `.bin` 파일입니다.
+- 설치 파일은 `release/BandLyricSync-Setup-0.6.3-win64.exe`와 같은 이름으로 시작하는 `.bin` 파일입니다.
 - Portable ZIP도 만들려면 `-SkipArchive`를 빼고 실행합니다.
 - 큰 설치 파일 하나로 빌드하려면 Inno Setup 7 x64 컴파일러를 사용합니다. 개발 PC에서만 필요합니다.
 - 패키징 시 Python, FFmpeg, CUDA 12.8 PyTorch와 cuDNN 9, OpenVINO를 포함합니다.
@@ -69,7 +69,7 @@ cd band-lyric-sync-tool
 ## 정확도 메모
 
 - 기본 `공연 보컬 기준점` 모드는 공연의 단어 시각을 빈 줄로 구분한 가사 또는 LRC와 대조합니다. 원곡 파일이나 URL은 초기 시간축을 잡는 데 쓰며, 시간이 있는 LRC만으로도 실행할 수 있습니다.
-- **곡 시작 전 4초 · 종료 후 7초 남기기**를 켜면 확인된 여유 구간만 앞뒤에서 각각 자릅니다. 곡 시작은 반주와 노래 보컬 중 먼저 들어오는 공연 소리입니다. 상단 타이틀도 자르기 설정과 관계없이 이 시점보다 최대 4초 먼저 표시됩니다. 뚜렷한 시작점을 찾지 못하면 영상 시작을 사용합니다.
+- **곡 시작 전 3초 남기기 (앞부분만)**를 켜면 곡 시작 전 3초를 남기고 앞부분을 자릅니다. 영상 끝은 원본 그대로 유지합니다. 곡 시작은 반주와 노래 보컬 중 먼저 들어오는 공연 소리입니다. 상단 타이틀은 자르기 설정과 관계없이 이 시점보다 최대 4초 먼저 표시됩니다. 뚜렷한 시작점을 찾지 못하면 영상 시작을 사용합니다.
 - 초반의 원곡-공연 시간차가 뒤쪽의 안정된 시간차와 크게 다를 때만 공연 보컬의 첫 최대 5줄을 두 구간에서 다시 정렬합니다. 일치하는 줄만 보정하고, 시각을 확인하지 못한 줄은 검토로 표시합니다. 뒤쪽 자막 시간은 이 보정으로 이동하지 않습니다.
 - 구간 보간은 가까이 있는 두 보컬 기준점 사이에서만 적용합니다. 타임라인의 `검토 필요`에는 보간된 줄과 참조 시각을 유지한 줄을 표시합니다.
 - 이전 방식과 비교하려면 정렬 탭의 `기존 레퍼런스 DTW`를 선택합니다.

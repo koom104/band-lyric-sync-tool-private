@@ -1,6 +1,6 @@
 ﻿param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = "0.6.2",
+    [string]$Version = "0.6.3",
     [string]$CompilerPath,
     [switch]$SkipDependencies,
     [switch]$SkipArchive,
@@ -208,12 +208,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "OpenVINO runtime validation failed."
 }
 
+$VideoExcludes = @('mp4', 'mov', 'mkv', 'webm', 'avi', 'wmv', 'm4v', 'mts', 'mpeg', 'mpg') | ForEach-Object { "--exclude=*.$_" }
 $PortableArchive = Join-Path $ReleaseRoot "BandLyricSync-$Version-portable-win64.zip"
 if (-not $SkipArchive) {
     if (Test-Path -LiteralPath $PortableArchive) {
         Remove-Item -LiteralPath $PortableArchive -Force
     }
-    & tar.exe -a -c -f $PortableArchive -C $BuildRoot "BandLyricSync-portable"
+    & tar.exe -a -c -f $PortableArchive @VideoExcludes -C $BuildRoot "BandLyricSync-portable"
     if ($LASTEXITCODE -ne 0) {
         throw "Portable archive creation failed."
     }
@@ -238,7 +239,7 @@ if (-not $SkipInstaller) {
     $PayloadArchive = Join-Path $InstallerStaging "payload.zip"
     $PayloadInputs = @(Get-ChildItem -LiteralPath $PortableRoot -Name)
     Write-Host "Compressing the installer payload."
-    & tar.exe -a -c -f $PayloadArchive --options "zip:compression-level=1" `
+    & tar.exe -a -c -f $PayloadArchive --options "zip:compression-level=1" @VideoExcludes `
         --exclude "__pycache__" --exclude "*.pyc" `
         --exclude "runtime/Lib/site-packages/torch/include" `
         --exclude "runtime/Lib/site-packages/torch/lib/*.lib" `
