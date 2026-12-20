@@ -6,7 +6,7 @@
 
 Windows 10/11 x64에서 릴리즈의 `BandLyricSync-Setup-0.6.3-win64.exe`와 같은 버전의 `.bin` 파일을 모두 같은 폴더에 받은 뒤 EXE를 실행합니다. 설치 후 시작 메뉴에서 **Band Lyric Sync**를 엽니다. 통합 설치 파일에는 글꼴, Python, FFmpeg와 GPU 런타임이 포함되어 있습니다. 기본 브라우저에서 열리며 서버와 영상 처리는 이 PC에서 실행됩니다.
 
-- Whisper와 Demucs 모델은 처음 사용할 때 인터넷에서 자동으로 다운로드됩니다. LRCLIB 및 YouTube 조회에도 인터넷이 필요합니다.
+- 설치본에 포함된 글꼴은 앱에서 바로 선택할 수 있습니다. Whisper와 Demucs 모델은 처음 사용할 때 인터넷에서 자동으로 다운로드됩니다. LRCLIB 및 YouTube 조회에도 인터넷이 필요합니다.
 - 지원되는 NVIDIA GPU의 CUDA와 Intel Arc의 OpenVINO, Quick Sync를 사용할 수 있습니다. GPU 가속에는 호환 드라이버가 필요합니다. Intel Arc용 Demucs 가속은 별도 소스 설정이며, 설치본에서는 Intel PC의 보컬 분리에 CPU를 사용합니다.
 - 작업 결과, 캐시, 로그는 `%LOCALAPPDATA%\BandLyricSync`에 저장됩니다.
 

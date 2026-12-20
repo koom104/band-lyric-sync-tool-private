@@ -4208,6 +4208,29 @@ def subtitle_font_name(font: str | None) -> str:
     return re.sub(r"[,\x00-\x1f]", " ", font or "").strip() or "Malgun Gothic"
 
 
+def _bundled_subtitle_fonts_dir() -> Path:
+    if (ROOT.parent / "BandLyricSync.exe").is_file():
+        return ROOT.parent / "fonts"
+    return ROOT / "packaging" / "fonts"
+
+
+def _bundled_font_names(directory: Path) -> set[str]:
+    if not directory.is_dir():
+        return set()
+    from fontTools.ttLib import TTFont, TTLibError
+
+    families = set()
+    for path in directory.glob("*tf"):
+        try:
+            with TTFont(path, lazy=True) as font:
+                for name in font["name"].names:
+                    if name.nameID in (1, 16):  # Font family and typographic family, including localized names.
+                        families.add(name.toUnicode())
+        except (OSError, ValueError, TTLibError, KeyError):
+            continue
+    return families
+
+
 @lru_cache(maxsize=1)
 def installed_subtitle_fonts() -> tuple[str, ...]:
     fallback = ("Malgun Gothic", "Segoe UI", "Arial", "Yu Gothic")
@@ -4226,10 +4249,11 @@ def installed_subtitle_fonts() -> tuple[str, ...]:
             ]))
         else:
             raw = re.split(r"[,\n]", run_output(["fc-list", "--format=%{family}\n"]))
-        names = {name.strip().casefold(): name.strip() for name in raw if name.strip() and not name.startswith("@")}
-        return tuple(names[key] for key in sorted(names)) or fallback
     except (OSError, RuntimeError, ValueError):
-        return fallback
+        raw = fallback
+    names = {name.strip().casefold(): name.strip() for name in [*raw, *_bundled_font_names(_bundled_subtitle_fonts_dir())]
+             if name.strip() and not name.startswith("@")}
+    return tuple(names[key] for key in sorted(names)) or fallback
 
 
 def subtitle_placement(
@@ -4612,7 +4636,9 @@ def _trim_video(video: Path, output: Path, start: float, end: float) -> None:
 
 
 def _subtitle_filter(ass_path: Path) -> str:
-    return f"subtitles='{filter_escape_path(ass_path)}'"
+    settings = f"subtitles='{filter_escape_path(ass_path)}'"
+    fonts = _bundled_subtitle_fonts_dir()
+    return settings + f":fontsdir='{filter_escape_path(fonts)}'" if fonts.is_dir() else settings
 
 
 def burn_subtitles(video: Path, ass_path: Path, output_path: Path) -> str:

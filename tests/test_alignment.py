@@ -357,6 +357,19 @@ class AlignmentTests(unittest.TestCase):
             self.assertIn(",Default,,0,0,0,,lyrics", ass)
             self.assertEqual(app.timeline_rows([cue.__dict__], "검토 필요")[0][-1], "검토 · timing review")
 
+    def test_bundled_fonts_are_available_to_the_editor_and_subtitle_renderer(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(app, "_bundled_font_names", return_value={"Pretendard JP", "Bundled font"}),
+            patch.object(app, "run_output", side_effect=OSError),
+        ):
+            directory = Path(folder)
+            with patch.object(app, "_bundled_subtitle_fonts_dir", return_value=directory):
+                names = app.installed_subtitle_fonts.__wrapped__()
+                self.assertIn("Pretendard JP", names)
+                self.assertIn("Bundled font", names)
+                self.assertIn(":fontsdir=", app._subtitle_filter(directory / "test.ass"))
+
     def test_cover_automatically_loads_verified_catalog_without_manual_lyrics(self):
         with tempfile.TemporaryDirectory() as folder:
             job = Path(folder)
