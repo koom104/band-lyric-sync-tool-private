@@ -2190,15 +2190,22 @@ class AlignmentTests(unittest.TestCase):
         with patch.object(app, "_wav_frame_levels", return_value=app.np.full(600, -18)):
             self.assertEqual(app._sustained_music_entry(Path("already-playing.wav")), 0)
 
-    @unittest.skipUnless(app.os.name == "nt", "Windows native folder picker")
-    def test_windows_output_picker_uses_winforms_without_tkinter(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(app.subprocess, "check_output", return_value=directory + "\n") as pick:
-            self.assertEqual(app._browse_output_folder(directory), directory)
-        command = pick.call_args.args[0]
-        self.assertIn("-STA", command)
-        script = app.base64.b64decode(command[-1]).decode("utf-16-le")
-        self.assertIn("FolderBrowserDialog", script)
-        self.assertEqual(pick.call_args.kwargs["env"]["BAND_LYRIC_SYNC_PICKER_PATH"], directory)
+    def test_output_picker_lists_folders_and_returns_the_selected_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "공연 결과"
+            folder.mkdir()
+            (Path(directory) / "ignore.txt").touch()
+            visible, current, choices, error = app._list_output_folders(str(folder / "미생성"), open_picker=True)
+            self.assertTrue(visible["visible"])
+            self.assertEqual(current, str(folder))
+            self.assertEqual(error, "")
+            _, parent, choices, _ = app._list_output_folders(current, parent=True)
+            self.assertEqual(parent, directory)
+            self.assertEqual(choices["choices"], [("공연 결과", str(folder))])
+            output, picker, error = app._choose_output_folder(str(folder))
+            self.assertEqual(output, str(folder))
+            self.assertFalse(picker["visible"])
+            self.assertEqual(error, "")
 
     def test_melon_recovers_unambiguous_long_cover_title_with_a_misplaced_word(self):
         entered = "저물어가는 하늘 아래 너 우리가 걸어가던"

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import csv
 import hashlib
 import html
@@ -8379,61 +8378,27 @@ def save_timing_review(job, selected, start, end, offset, burn_mp4, filter_mode,
             f"{message} · {detail}", *updated_batch)
 
 
-def _browse_output_folder(current_dir: str = "") -> object:
-    """Open a native folder picker dialog and return the chosen directory."""
-    initial = current_dir.strip() if current_dir and Path(current_dir.strip()).is_dir() else str(DATA_ROOT)
-    if os.name == "nt":
-        script = r"""
-        $ErrorActionPreference = 'Stop'
-        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-        Add-Type -AssemblyName System.Windows.Forms
-        $owner = [System.Windows.Forms.Form]::new()
-        $owner.TopMost = $true
-        $owner.ShowInTaskbar = $false
-        $dialog = [System.Windows.Forms.FolderBrowserDialog]::new()
-        try {
-            $dialog.Description = '결과 저장 폴더 선택'
-            $dialog.SelectedPath = $env:BAND_LYRIC_SYNC_PICKER_PATH
-            if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
-                [Console]::WriteLine($dialog.SelectedPath)
-            }
-        } finally {
-            $dialog.Dispose()
-            $owner.Dispose()
-        }
-        """
-        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-        try:
-            chosen = subprocess.check_output(
-                [str(powershell), "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", encoded],
-                env={**os.environ, "BAND_LYRIC_SYNC_PICKER_PATH": initial}, text=True, encoding="utf-8",
-                creationflags=subprocess.CREATE_NO_WINDOW, timeout=300,
-            ).strip()
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise gr.Error("Windows 폴더 선택 창을 열지 못했습니다.") from exc
-        return chosen or gr.skip()
-    script = (
-        "import tkinter as tk\n"
-        "from tkinter import filedialog\n"
-        "root = tk.Tk()\n"
-        "root.withdraw()\n"
-        "root.attributes('-topmost', True)\n"
-        f"path = filedialog.askdirectory(initialdir={initial!r}, title='결과 저장 폴더 선택')\n"
-        "root.destroy()\n"
-        "print(path or '')\n"
-    )
-    python = Path(sys.executable)
-    if python.name.lower() == "pythonw.exe":
-        python = python.with_name("python.exe")
+def _list_output_folders(value: str, *, open_picker=False, parent=False):
     try:
-        chosen = subprocess.check_output(
-            [str(python), "-c", script],
-            text=True, encoding="utf-8", errors="replace", timeout=120,
-        ).strip()
-        return chosen if chosen else gr.skip()
-    except Exception:
-        return gr.skip()
+        path = Path((value or "").strip() or DATA_ROOT).expanduser().resolve()
+        if open_picker and not path.is_dir():
+            path = path.parent if path.parent.is_dir() else DATA_ROOT
+        if parent:
+            path = path.parent
+        with os.scandir(path) as entries:
+            directories = sorted((entry.name, entry.path) for entry in entries if entry.is_dir())
+        return gr.update(visible=True), str(path), gr.update(choices=directories, value=None), ""
+    except (OSError, ValueError):
+        return gr.update(visible=True), gr.skip(), gr.update(choices=[], value=None), "이 폴더를 열 수 없습니다. 다른 경로를 입력하세요."
+
+
+def _choose_output_folder(value: str):
+    try:
+        if value and Path(value).expanduser().is_dir():
+            return str(Path(value).expanduser().resolve()), gr.update(visible=False), ""
+    except (OSError, ValueError):
+        pass
+    return gr.skip(), gr.update(visible=True), "저장할 폴더를 먼저 열거나 경로를 입력하세요."
 
 
 def _populate_batch_rows(files: list | None) -> list[list[str]]:
@@ -9032,6 +8997,15 @@ def build_app() -> gr.Blocks:
                                 scale=4,
                             )
                             browse_dir_btn = gr.Button("폴더 선택", scale=1)
+                        with gr.Group(visible=False) as folder_picker:
+                            with gr.Row():
+                                folder_path = gr.Textbox(label="폴더 경로", scale=4)
+                                folder_parent = gr.Button("상위 폴더", scale=1)
+                            folder_children = gr.Dropdown(label="하위 폴더", choices=[], interactive=True)
+                            with gr.Row():
+                                folder_accept = gr.Button("이 폴더 선택", variant="primary", size="sm")
+                                folder_cancel = gr.Button("닫기", size="sm")
+                            folder_status = gr.Markdown()
                         with gr.Row():
                             global_offset = gr.Slider(label="전체 시간 이동 (초)", minimum=-10, maximum=10, value=0, step=0.1)
                             pre_roll = gr.Slider(label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.25, step=0.05)
@@ -9168,13 +9142,16 @@ def build_app() -> gr.Blocks:
                     show_progress="minimal", concurrency_id="batch-actions",
                     api_name="shift_all_subtitles" if whole_song else "edit_subtitle_timing",
                 )
-            browse_folder = browse_dir_btn.click(
-                _browse_output_folder,
-                inputs=[batch_out_dir],
-                outputs=[batch_out_dir],
-                queue=False,
-                show_progress="hidden",
-            )
+            folder_outputs = [folder_picker, folder_path, folder_children, folder_status]
+            browse_dir_btn.click(partial(_list_output_folders, open_picker=True), inputs=batch_out_dir,
+                                 outputs=folder_outputs, queue=False, api_name="browse_output_folder")
+            folder_path.submit(_list_output_folders, inputs=folder_path, outputs=folder_outputs, queue=False)
+            folder_children.input(_list_output_folders, inputs=folder_children, outputs=folder_outputs, queue=False)
+            folder_parent.click(partial(_list_output_folders, parent=True), inputs=folder_path,
+                                outputs=folder_outputs, queue=False)
+            folder_cancel.click(lambda: gr.update(visible=False), outputs=folder_picker, queue=False)
+            browse_folder = folder_accept.click(_choose_output_folder, inputs=folder_path,
+                                                outputs=[batch_out_dir, folder_picker, folder_status], queue=False)
             gr.on(
                 triggers=[batch_videos.upload, batch_videos.delete, batch_videos.clear],
                 fn=partial(_refresh_batch_files, persist=True),
