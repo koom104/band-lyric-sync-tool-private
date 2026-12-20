@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import wave
 from bisect import bisect_left, bisect_right
 from collections import Counter
@@ -8378,27 +8379,89 @@ def save_timing_review(job, selected, start, end, offset, burn_mp4, filter_mode,
             f"{message} · {detail}", *updated_batch)
 
 
-def _list_output_folders(value: str, *, open_picker=False, parent=False):
-    try:
-        path = Path((value or "").strip() or DATA_ROOT).expanduser().resolve()
-        if open_picker and not path.is_dir():
-            path = path.parent if path.parent.is_dir() else DATA_ROOT
-        if parent:
-            path = path.parent
-        with os.scandir(path) as entries:
-            directories = sorted((entry.name, entry.path) for entry in entries if entry.is_dir())
-        return gr.update(visible=True), str(path), gr.update(choices=directories, value=None), ""
-    except (OSError, ValueError):
-        return gr.update(visible=True), gr.skip(), gr.update(choices=[], value=None), "이 폴더를 열 수 없습니다. 다른 경로를 입력하세요."
+def _windows_folder_dialog(initial: Path) -> str:
+    """Open Explorer's common item dialog in folder-picker mode on an STA thread."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    ole32 = c.OleDLL("ole32")
+    ole32_void = c.WinDLL("ole32")
+    ole32_void.CoUninitialize.restype = None
+    ole32_void.CoTaskMemFree.argtypes = [c.c_void_p]
+    ole32_void.CoTaskMemFree.restype = None
+    shell32 = c.OleDLL("shell32")
+    user32 = c.WinDLL("user32", use_last_error=True)
+    pointer = c.c_void_p
+    user32.CreateWindowExW.argtypes = [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_int, c.c_int, c.c_int, c.c_int,
+                                       w.HWND, w.HMENU, w.HINSTANCE, pointer]
+    user32.CreateWindowExW.restype = w.HWND
+    user32.DestroyWindow.argtypes = [w.HWND]
+    guid_type = c.c_ubyte * 16
+    dialog_class = guid_type.from_buffer_copy(uuid.UUID("dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7").bytes_le)
+    dialog_iid = guid_type.from_buffer_copy(uuid.UUID("d57c7288-d4ad-4768-be02-9d969532d960").bytes_le)
+    item_iid = guid_type.from_buffer_copy(uuid.UUID("43826d1e-e718-42ee-bc55-a1e261c37bfe").bytes_le)
+    out_pointer = c.POINTER(pointer)
+    hresult = c.c_long
+
+    def method(interface, slot, result, *argtypes):
+        address = c.cast(interface, c.POINTER(c.POINTER(pointer))).contents[slot]
+        return c.WINFUNCTYPE(result, pointer, *argtypes)(address)
+
+    def call(interface, slot, argtypes, *args):
+        status = method(interface, slot, hresult, *argtypes)(interface, *args)
+        if status < 0:
+            raise OSError(f"Windows folder dialog HRESULT 0x{status & 0xffffffff:08x}")
+
+    def release(interface):
+        method(interface, 2, w.ULONG)(interface)  # IUnknown::Release
+
+    with ExitStack() as cleanup:
+        ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
+        cleanup.callback(ole32_void.CoUninitialize)
+        dialog = pointer()
+        ole32.CoCreateInstance(c.byref(dialog_class), None, 1, c.byref(dialog_iid), c.byref(dialog))
+        cleanup.callback(release, dialog)
+        # IFileDialog::SetOptions, SetTitle, SetOkButtonLabel, SetFolder.
+        call(dialog, 9, (w.DWORD,), 0x20 | 0x40 | 0x8 | 0x800)  # PICKFOLDERS, FORCEFILESYSTEM, NOCHANGEDIR, PATHMUSTEXIST
+        call(dialog, 17, (w.LPCWSTR,), "결과 저장 폴더 선택")
+        call(dialog, 18, (w.LPCWSTR,), "폴더 선택")
+        folder = pointer()
+        shell32.SHCreateItemFromParsingName(w.LPCWSTR(str(initial)), None, c.byref(item_iid), c.byref(folder))
+        cleanup.callback(release, folder)
+        call(dialog, 12, (pointer,), folder)
+        # A visible topmost owner in our process keeps the Explorer window above the browser.
+        center_x, center_y = user32.GetSystemMetrics(0) // 2, user32.GetSystemMetrics(1) // 2
+        owner = user32.CreateWindowExW(0x88, "STATIC", "", 0x90000000, center_x, center_y, 1, 1, None, None, None, None)
+        if not owner:
+            raise c.WinError(c.get_last_error())
+        cleanup.callback(user32.DestroyWindow, owner)
+        try:
+            call(dialog, 3, (w.HWND,), owner)  # IModalWindow::Show
+        except OSError as exc:
+            if str(exc).endswith("0x800704c7"):  # ERROR_CANCELLED
+                return ""
+            raise
+        selection = pointer()
+        call(dialog, 20, (out_pointer,), c.byref(selection))  # IFileDialog::GetResult
+        cleanup.callback(release, selection)
+        selected_path = pointer()
+        call(selection, 5, (w.DWORD, out_pointer), 0x80058000, c.byref(selected_path))  # SIGDN_FILESYSPATH
+        cleanup.callback(ole32_void.CoTaskMemFree, selected_path)
+        return c.wstring_at(selected_path)
 
 
-def _choose_output_folder(value: str):
+def _browse_output_folder(current_dir: str = "") -> object:
+    initial = Path((current_dir or "").strip() or DATA_ROOT).expanduser()
+    if not initial.is_dir():
+        initial = initial.parent if initial.parent.is_dir() else DATA_ROOT
+    if os.name != "nt":
+        raise gr.Error("저장 폴더 경로를 직접 입력하세요.")
     try:
-        if value and Path(value).expanduser().is_dir():
-            return str(Path(value).expanduser().resolve()), gr.update(visible=False), ""
-    except (OSError, ValueError):
-        pass
-    return gr.skip(), gr.update(visible=True), "저장할 폴더를 먼저 열거나 경로를 입력하세요."
+        with ThreadPoolExecutor(max_workers=1) as dialog_thread:
+            chosen = dialog_thread.submit(_windows_folder_dialog, initial.resolve()).result()
+    except (OSError, ValueError) as exc:
+        raise gr.Error("Windows 탐색기의 폴더 선택 창을 열지 못했습니다.") from exc
+    return chosen or gr.skip()
 
 
 def _populate_batch_rows(files: list | None) -> list[list[str]]:
@@ -8997,15 +9060,6 @@ def build_app() -> gr.Blocks:
                                 scale=4,
                             )
                             browse_dir_btn = gr.Button("폴더 선택", scale=1)
-                        with gr.Group(visible=False) as folder_picker:
-                            with gr.Row():
-                                folder_path = gr.Textbox(label="폴더 경로", scale=4)
-                                folder_parent = gr.Button("상위 폴더", scale=1)
-                            folder_children = gr.Dropdown(label="하위 폴더", choices=[], interactive=True)
-                            with gr.Row():
-                                folder_accept = gr.Button("이 폴더 선택", variant="primary", size="sm")
-                                folder_cancel = gr.Button("닫기", size="sm")
-                            folder_status = gr.Markdown()
                         with gr.Row():
                             global_offset = gr.Slider(label="전체 시간 이동 (초)", minimum=-10, maximum=10, value=0, step=0.1)
                             pre_roll = gr.Slider(label="자막 선행 표시 (초)", minimum=0.0, maximum=0.5, value=0.25, step=0.05)
@@ -9142,16 +9196,8 @@ def build_app() -> gr.Blocks:
                     show_progress="minimal", concurrency_id="batch-actions",
                     api_name="shift_all_subtitles" if whole_song else "edit_subtitle_timing",
                 )
-            folder_outputs = [folder_picker, folder_path, folder_children, folder_status]
-            browse_dir_btn.click(partial(_list_output_folders, open_picker=True), inputs=batch_out_dir,
-                                 outputs=folder_outputs, queue=False, api_name="browse_output_folder")
-            folder_path.submit(_list_output_folders, inputs=folder_path, outputs=folder_outputs, queue=False)
-            folder_children.input(_list_output_folders, inputs=folder_children, outputs=folder_outputs, queue=False)
-            folder_parent.click(partial(_list_output_folders, parent=True), inputs=folder_path,
-                                outputs=folder_outputs, queue=False)
-            folder_cancel.click(lambda: gr.update(visible=False), outputs=folder_picker, queue=False)
-            browse_folder = folder_accept.click(_choose_output_folder, inputs=folder_path,
-                                                outputs=[batch_out_dir, folder_picker, folder_status], queue=False)
+            browse_folder = browse_dir_btn.click(_browse_output_folder, inputs=batch_out_dir, outputs=batch_out_dir,
+                                                queue=False, api_name="browse_output_folder")
             gr.on(
                 triggers=[batch_videos.upload, batch_videos.delete, batch_videos.clear],
                 fn=partial(_refresh_batch_files, persist=True),
