@@ -2290,6 +2290,57 @@ class AlignmentTests(unittest.TestCase):
             self.assertEqual(prev_upd2, str(mp4_path))
             self.assertIn("QSV", status2)
 
+    def test_stop_batch_cancels_only_the_calling_session(self):
+        first, second = Event(), Event()
+        with (
+            patch.dict(app._active_batch_jobs, {"first": first, "second": second}, clear=True),
+            patch.object(app.gr, "Info"),
+        ):
+            app.stop_batch_job(SimpleNamespace(session_hash="unknown"))
+        self.assertFalse(first.is_set())
+        self.assertFalse(second.is_set())
+        with (
+            patch.dict(app._active_batch_jobs, {"first": first, "second": second}, clear=True),
+            patch.object(app.gr, "Info"),
+        ):
+            app.stop_batch_job(SimpleNamespace(session_hash="second"))
+        self.assertFalse(first.is_set())
+        self.assertTrue(second.is_set())
+
+    def test_burn_subtitles_retries_with_aac_when_cpu_audio_copy_fails(self):
+        with (
+            patch.object(app, "ffmpeg_has_encoder", return_value=False),
+            patch.object(app, "run", side_effect=[RuntimeError("Could not write header"), None]) as runner,
+        ):
+            encoder = app.burn_subtitles(Path("input.mov"), Path("subtitle.ass"), Path("output.mp4"))
+
+        self.assertEqual(encoder, "libx264 CPU fallback (AAC audio)")
+        self.assertIn("copy", runner.call_args_list[0].args[0])
+        self.assertIn("aac", runner.call_args_list[1].args[0])
+
+    def test_run_subtitle_worker_includes_log_tail_on_failure(self):
+        class FailingProcess:
+            pid = 12345
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+            def kill(self):
+                pass
+
+            def wait(self):
+                return 1
+
+        def fake_popen(*_args, **kwargs):
+            kwargs["stdout"].write(b"RuntimeError: boom details\n")
+            kwargs["stdout"].flush()
+            return FailingProcess()
+
+        with patch.object(app.subprocess, "Popen", side_effect=fake_popen):
+            with self.assertRaisesRegex(RuntimeError, "boom details"):
+                app._run_subtitle_worker((), Event())
+
 
 if __name__ == "__main__":
     unittest.main()

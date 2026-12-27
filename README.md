@@ -4,7 +4,7 @@
 
 ## Windows 설치
 
-Windows 10/11 x64에서 릴리즈의 `BandLyricSync-Setup-0.6.3-win64.exe`와 같은 버전의 `.bin` 파일을 모두 같은 폴더에 받은 뒤 EXE를 실행합니다. 설치 후 시작 메뉴에서 **Band Lyric Sync**를 엽니다. 통합 설치 파일에는 글꼴, Python, FFmpeg와 GPU 런타임이 포함되어 있습니다. 기본 브라우저에서 열리며 서버와 영상 처리는 이 PC에서 실행됩니다.
+Windows 10/11 x64에서 릴리즈의 `BandLyricSync-Setup-0.6.4-win64.exe`와 같은 버전의 `.bin` 파일을 모두 같은 폴더에 받은 뒤 EXE를 실행합니다. 설치 후 시작 메뉴에서 **Band Lyric Sync**를 엽니다. 통합 설치 파일에는 글꼴, Python, FFmpeg와 GPU 런타임이 포함되어 있습니다. 기본 브라우저에서 열리며 서버와 영상 처리는 이 PC에서 실행됩니다.
 
 - 설치본에 포함된 글꼴은 앱에서 바로 선택할 수 있습니다. Whisper와 Demucs 모델은 처음 사용할 때 인터넷에서 자동으로 다운로드됩니다. LRCLIB 및 YouTube 조회에도 인터넷이 필요합니다.
 - 지원되는 NVIDIA GPU의 CUDA와 Intel Arc의 OpenVINO, Quick Sync를 사용할 수 있습니다. GPU 가속에는 호환 드라이버가 필요합니다. Intel Arc용 Demucs 가속은 별도 소스 설정이며, 설치본에서는 Intel PC의 보컬 분리에 CPU를 사용합니다.
@@ -22,17 +22,17 @@ cd band-lyric-sync-tool
 ```
 
 브라우저에 표시되는 로컬 주소를 열면 됩니다.
-이미 실행 중이면 [http://127.0.0.1:7860](http://127.0.0.1:7860)으로 접속하면 됩니다.
+이미 실행 중이면 소스로 실행한 경우 [http://127.0.0.1:7860](http://127.0.0.1:7860), Windows 설치본으로 실행한 경우 기본 주소인 [http://127.0.0.1:7870](http://127.0.0.1:7870)으로 접속하면 됩니다.
 
 ## Windows 설치본 빌드
 
 개발 환경에서 설치본과 portable 압축 파일을 만들려면:
 
 ```powershell
-.\build-release.ps1 -Version 0.6.3 -SkipArchive -CompilerPath 'C:\Path\To\ISCC.exe'
+.\build-release.ps1 -Version 0.6.4 -SkipArchive -CompilerPath 'C:\Path\To\ISCC.exe'
 ```
 
-- 설치 파일은 `release/BandLyricSync-Setup-0.6.3-win64.exe`와 같은 이름으로 시작하는 `.bin` 파일입니다.
+- 설치 파일은 `release/BandLyricSync-Setup-0.6.4-win64.exe`와 같은 이름으로 시작하는 `.bin` 파일입니다.
 - Portable ZIP도 만들려면 `-SkipArchive`를 빼고 실행합니다.
 - 큰 설치 파일 하나로 빌드하려면 Inno Setup 7 x64 컴파일러를 사용합니다. 개발 PC에서만 필요합니다.
 - 패키징 시 Python, FFmpeg, CUDA 12.8 PyTorch와 cuDNN 9, OpenVINO를 포함합니다.

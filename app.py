@@ -158,9 +158,10 @@ class ForcedTimingCandidate:
     source: str
 
 
-def run(cmd: list[str], cwd: Path | None = None) -> None:
+def run(cmd: list[str], cwd: Path | None = None, *, timeout: float | None = None) -> None:
     env = os.environ.copy()
     env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     proc = subprocess.run(
         cmd,
         cwd=cwd,
@@ -170,14 +171,23 @@ def run(cmd: list[str], cwd: Path | None = None) -> None:
         errors="replace",
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        timeout=timeout,
+        **extra,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed:\n{' '.join(cmd)}\n\n{proc.stdout[-4000:]}")
 
 
-def run_output(cmd: list[str], cwd: Path | None = None, *, allow_partial: bool = False) -> str:
+def run_output(
+    cmd: list[str],
+    cwd: Path | None = None,
+    *,
+    allow_partial: bool = False,
+    timeout: float | None = None,
+) -> str:
     env = os.environ.copy()
     env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     proc = subprocess.run(
         cmd,
         cwd=cwd,
@@ -187,6 +197,8 @@ def run_output(cmd: list[str], cwd: Path | None = None, *, allow_partial: bool =
         errors="replace",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=timeout,
+        **extra,
     )
     if proc.returncode != 0 and not (allow_partial and proc.stdout.strip()):
         raise RuntimeError(f"Command failed:\n{' '.join(cmd)}\n\n{proc.stderr[-4000:]}")
@@ -4659,7 +4671,7 @@ def burn_subtitles(video: Path, ass_path: Path, output_path: Path) -> str:
             return f"{encoder} GPU"
         except (RuntimeError, OSError):
             continue
-    run([
+    base_cpu_cmd = [
         "ffmpeg",
         "-y",
         "-i",
@@ -4672,11 +4684,13 @@ def burn_subtitles(video: Path, ass_path: Path, output_path: Path) -> str:
         "veryfast",
         "-crf",
         "20",
-        "-c:a",
-        "copy",
-        str(output_path),
-    ])
-    return "libx264 CPU fallback"
+    ]
+    try:
+        run([*base_cpu_cmd, "-c:a", "copy", str(output_path)])
+        return "libx264 CPU fallback"
+    except RuntimeError:
+        run([*base_cpu_cmd, "-c:a", "aac", "-b:a", "192k", str(output_path)])
+        return "libx264 CPU fallback (AAC audio)"
 
 
 def safe_slug(text: str) -> str:
@@ -7851,7 +7865,12 @@ def _run_subtitle_worker(args: tuple, stopped: Event) -> list | dict | None:
                 if stopped.is_set():
                     return None
                 if process.returncode != 0 or not result_path.is_file():
-                    raise RuntimeError(f"자막 작업이 비정상 종료되었습니다 (코드 {process.returncode}).")
+                    worker_log = Path(directory) / "worker.log"
+                    tail = ""
+                    if worker_log.is_file():
+                        tail = worker_log.read_text(encoding="utf-8", errors="replace")[-4000:].strip()
+                    detail = f"\n\n{tail}" if tail else ""
+                    raise RuntimeError(f"자막 작업이 비정상 종료되었습니다 (코드 {process.returncode}).{detail}")
                 return json.loads(result_path.read_text(encoding="utf-8"))
             finally:
                 _terminate_subtitle_worker(process)
@@ -8530,7 +8549,7 @@ _batch_export_lock = Lock()
 
 def stop_batch_job(request: gr.Request) -> None:
     with _batch_jobs_lock:
-        stopped = _active_batch_jobs.get(request.session_hash) or next(iter(_active_batch_jobs.values()), None)
+        stopped = _active_batch_jobs.get(request.session_hash)
         if stopped is not None:
             stopped.set()
     if stopped is None:

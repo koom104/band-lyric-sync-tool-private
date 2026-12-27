@@ -1,6 +1,6 @@
 ﻿param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = "0.6.3",
+    [string]$Version = "0.6.4",
     [string]$CompilerPath,
     [switch]$SkipDependencies,
     [switch]$SkipArchive,
@@ -123,6 +123,13 @@ Copy-Item -LiteralPath (Join-Path $Root "openvino_asr.py") -Destination (Join-Pa
 Copy-Item -LiteralPath (Join-Path $Root "packaging\launcher.py") -Destination (Join-Path $PortableRoot "app\launcher.py") -Force
 Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination (Join-Path $PortableRoot "README.md") -Force
 Copy-Item -LiteralPath (Join-Path $Root "THIRD_PARTY_NOTICES.txt") -Destination (Join-Path $PortableRoot "THIRD_PARTY_NOTICES.txt") -Force
+
+$FontRoot = Join-Path $Root "packaging\fonts"
+if (Test-Path -LiteralPath $FontRoot -PathType Container) {
+    $PortableFonts = Join-Path $PortableRoot "fonts"
+    New-Item -ItemType Directory -Force -Path $PortableFonts | Out-Null
+    Copy-Item -Path (Join-Path $FontRoot "*.otf"), (Join-Path $FontRoot "*.ttf") -Destination $PortableFonts -Force -ErrorAction SilentlyContinue
+}
 
 foreach ($ToolName in @("ffmpeg", "ffprobe")) {
     $Command = Get-Command $ToolName -ErrorAction Stop
